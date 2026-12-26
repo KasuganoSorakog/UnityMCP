@@ -10,12 +10,14 @@ using UnityEditor;
 namespace MCPForUnity.Editor.Services
 {
     /// <summary>
-    /// Records HTTP transport reload state without automatically reconnecting after reload.
+    /// Handles graceful HTTP/WebSocket bridge teardown before Domain Reload and
+    /// resilient automatic reconnection afterward using project-scoped runtime state.
     /// </summary>
     [InitializeOnLoad]
     internal static class HttpBridgeReloadHandler
     {
         private static readonly SynchronizationContext EditorSynchronizationContext;
+        private static readonly int[] ReloadRetryDelaysMs = { 500, 1500, 3000, 5000, 8000, 10000 };
 
         static HttpBridgeReloadHandler()
         {
@@ -23,17 +25,10 @@ namespace MCPForUnity.Editor.Services
             AssemblyReloadEvents.beforeAssemblyReload += OnBeforeAssemblyReload;
             AssemblyReloadEvents.afterAssemblyReload += OnAfterAssemblyReload;
 
-            // 主线程预热包版本缓存：CheckRunningServerVersion 会在线程池里调 GetPackageVersion，
-            // 其内部 PackageInfo.FindForAssembly 仅主线程可用；此处（[InitializeOnLoad]，必在主线程、
-            // 且早于一切版本判定）预热后，后续任意线程直接命中缓存。
-            _ = AssetPathUtility.GetPackageVersion();
+            // Warm up all main-thread-only caches before any background task runs.
+            ServerManagementService.WarmupMainThreadCache();
         }
 
-        /// <summary>
-        /// Asset Import Worker 等批处理进程不得持有 MCP 连接：
-        /// 它们会用相同 project hash 注册并顶掉编辑器会话，导致命令路由错乱。
-        /// 设置 UNITY_MCP_ALLOW_BATCH 可强制放行（与 StdioBridgeHost 的守卫保持一致）。
-        /// </summary>
         internal static bool BatchModeBlocked()
         {
             return UnityEngine.Application.isBatchMode &&
@@ -54,32 +49,30 @@ namespace MCPForUnity.Editor.Services
 
                 if (shouldResume)
                 {
-                    EditorPrefs.SetBool(EditorPrefKeys.ResumeHttpAfterReload, true);
+                    McpProjectRuntimeState.SetResumeHttpAfterReload(true);
                     if (McpProjectSettings.GetAutoReconnect())
                     {
-                        EditorPrefs.DeleteKey(EditorPrefKeys.ManualReconnectRequired);
+                        McpProjectRuntimeState.SetManualReconnectRequired(false);
                     }
                     else
                     {
-                        EditorPrefs.SetBool(EditorPrefKeys.ManualReconnectRequired, true);
+                        McpProjectRuntimeState.SetManualReconnectRequired(true);
                     }
                 }
                 else
                 {
-                    EditorPrefs.DeleteKey(EditorPrefKeys.ResumeHttpAfterReload);
+                    McpProjectRuntimeState.SetResumeHttpAfterReload(false);
                 }
 
                 if (shouldResume)
                 {
                     RuntimeSamplingService.CompleteForDomainReload();
-                    // 域重载前取消所有 pending 命令（对齐 StdioBridgeHost.Stop 的模式），
-                    // 避免旧命令在新域中继续执行或悬挂到超时
                     try { TransportCommandDispatcher.CancelAllPending("domain_reload"); } catch { }
 
-                    var stopTask = transport.StopAsync(TransportMode.Http);
-                    // 域重载前有限同步等待旧连接关闭，避免新域注册时旧会话仍存活造成瞬时双会话。
-                    // StopAsync 内部全程 ConfigureAwait(false)，无主线程死锁风险；超时则放弃，由服务端顶替逻辑兜底。
-                    try { stopTask.Wait(TimeSpan.FromMilliseconds(750)); } catch { }
+                    // Inform the central server this disconnect is an expected domain reload so
+                    // incoming AI tool calls briefly wait instead of failing immediately.
+                    var stopTask = transport.StopAsync(TransportMode.Http, "domain_reload");
+                    try { stopTask.Wait(TimeSpan.FromMilliseconds(900)); } catch { }
                     stopTask.ContinueWith(t =>
                     {
                         if (t.IsFaulted && t.Exception != null)
@@ -95,19 +88,9 @@ namespace MCPForUnity.Editor.Services
             }
         }
 
-        /// <summary>
-        /// 本工程 Session 是否已被同工程另一实例顶替（项目级标记，由 WebSocketTransportClient 写入）。
-        /// </summary>
         internal static bool IsSuperseded()
         {
-            try
-            {
-                return EditorPrefs.GetBool(EditorPrefKeys.SupersededPrefix + ProjectIdentityUtility.GetProjectHash(), false);
-            }
-            catch
-            {
-                return false;
-            }
+            return McpProjectRuntimeState.GetSuperseded();
         }
 
         private static void OnAfterAssemblyReload()
@@ -123,23 +106,8 @@ namespace MCPForUnity.Editor.Services
                 return;
             }
 
-            bool resume = false;
-            try
-            {
-                // Only resume HTTP if it is still the selected transport.
-                bool useHttp = McpProjectSettings.GetUseHttpTransport();
-                resume = useHttp && EditorPrefs.GetBool(EditorPrefKeys.ResumeHttpAfterReload, false);
-                if (resume)
-                {
-                    EditorPrefs.DeleteKey(EditorPrefKeys.ResumeHttpAfterReload);
-                }
-            }
-            catch (Exception ex)
-            {
-                McpLog.Warn($"Failed to read HTTP bridge reload flag: {ex.Message}");
-                resume = false;
-            }
-
+            bool useHttp = McpProjectSettings.GetUseHttpTransport();
+            bool resume = useHttp && McpProjectRuntimeState.ConsumeResumeHttpAfterReload();
             if (!resume)
             {
                 return;
@@ -151,7 +119,7 @@ namespace MCPForUnity.Editor.Services
                 return;
             }
 
-            EditorPrefs.DeleteKey(EditorPrefKeys.ManualReconnectRequired);
+            McpProjectRuntimeState.SetManualReconnectRequired(false);
             _ = StartHttpAfterReloadAsync();
         }
 
@@ -159,25 +127,56 @@ namespace MCPForUnity.Editor.Services
         {
             try
             {
-                // 包升级触发的是域重载而非冷启动：恢复路径必须先做版本判定。
-                // 否则旧服务端会被立即重连，CentralServerAutoConnect 的版本判定会被"会话已连接"
-                // 早返回永久挡死（Editor.log 实证：三次升级版本日志零出现，服务端停在旧版数小时）。
-                // allowLaunch=false：Server 未运行时不主动拉起（尊重 CentralServerAutoStart 设置），
-                // 但"运行中 + 本项目启动 + 版本明确过旧"的停旧起新仍会执行——那是升级自愈，不是冷启动。
                 var settings = McpProjectSettings.Load();
-                if (settings.CentralServerEnabled && settings.CentralServerAutoStart)
+                bool allowLaunch = settings.CentralServerEnabled && settings.CentralServerAutoStart;
+                const int maxConnectAttempts = 10;
+                int attempt = 0;
+
+                while (attempt < maxConnectAttempts)
                 {
-                    await CentralServerAutoConnect.EnsureServerReadyWithVersionCheckAsync(allowLaunch: false);
+                    if (IsSuperseded() || !McpProjectSettings.GetAutoReconnect())
+                    {
+                        return;
+                    }
+
+                    // Do not burn retry attempts while Unity is still compiling or importing assets.
+                    if (!CentralServerAutoConnect.IsEditorReadyForAutoConnect())
+                    {
+                        await Task.Delay(1000);
+                        continue;
+                    }
+
+                    if (MCPServiceLocator.TransportManager.IsRunning(TransportMode.Http))
+                    {
+                        RunOnEditorThread(MCPForUnityEditorWindow.RequestHealthVerification);
+                        return;
+                    }
+
+                    attempt++;
+                    if (settings.CentralServerEnabled)
+                    {
+                        bool ready = await CentralServerAutoConnect.EnsureServerReadyWithVersionCheckAsync(allowLaunch: allowLaunch);
+                        if (!ready)
+                        {
+                            int delay = ReloadRetryDelaysMs[Math.Min(attempt - 1, ReloadRetryDelaysMs.Length - 1)];
+                            await Task.Delay(delay);
+                            continue;
+                        }
+                    }
+
+                    bool started = await MCPServiceLocator.TransportManager.StartAsync(TransportMode.Http);
+                    if (started)
+                    {
+                        McpLog.Info("UnityMCP 域重载后已自动恢复 Session 连接。");
+                        RunOnEditorThread(MCPForUnityEditorWindow.RequestHealthVerification);
+                        return;
+                    }
+
+                    int retryDelay = ReloadRetryDelaysMs[Math.Min(attempt - 1, ReloadRetryDelaysMs.Length - 1)];
+                    await Task.Delay(retryDelay);
                 }
 
-                bool started = await MCPServiceLocator.TransportManager.StartAsync(TransportMode.Http);
-                if (!started)
-                {
-                    McpLog.Warn("HTTP MCP bridge 自动重连失败，请在 MCP 面板手动连接。");
-                    return;
-                }
-
-                RunOnEditorThread(MCPForUnityEditorWindow.RequestHealthVerification);
+                McpLog.Warn("HTTP MCP bridge 域重载后多次自动重连未成功，请在 MCP 面板检查连接状态或手动连接。");
             }
             catch (Exception ex)
             {
@@ -187,17 +186,12 @@ namespace MCPForUnity.Editor.Services
 
         private static void RunOnEditorThread(Action action)
         {
-            if (action == null)
-            {
-                return;
-            }
-
+            if (action == null) return;
             if (EditorSynchronizationContext != null)
             {
                 EditorSynchronizationContext.Post(_ => action(), null);
                 return;
             }
-
             action();
         }
     }
@@ -205,11 +199,12 @@ namespace MCPForUnity.Editor.Services
     [InitializeOnLoad]
     internal static class CentralServerAutoConnect
     {
-        private const int MaxAttempts = 30;
-        private const int InitialDelayMs = 1000;
+        private const int MaxConnectAttempts = 20;
+        private const int InitialDelayMs = 800;
+        private const int CompileWaitPollMs = 1000;
         private const int RetryDelayMs = 2000;
         private const int ServerReadyPollMs = 500;
-        private const int ServerReadyTimeoutMs = 30000;
+        private const int ServerReadyTimeoutMs = 40000;
 
         private static bool running;
 
@@ -225,7 +220,6 @@ namespace MCPForUnity.Editor.Services
                 return;
             }
 
-            // 在第一个 await 之前（主线程）检查顶替标记：被同工程另一实例顶替后不再自动连接，避免互相顶替死循环
             if (HttpBridgeReloadHandler.IsSuperseded())
             {
                 McpLog.Warn("UnityMCP 自动连接已跳过：本工程 Session 已被同工程另一实例顶替（同项目多开？），需在 MCP 面板手动连接。");
@@ -248,9 +242,9 @@ namespace MCPForUnity.Editor.Services
                     return;
                 }
 
-                if (!settings.AutoReconnect && EditorPrefs.GetBool(EditorPrefKeys.ManualReconnectRequired, false))
+                if (!settings.AutoReconnect && McpProjectRuntimeState.GetManualReconnectRequired())
                 {
-                    McpLog.Warn("UnityMCP 自动连接已跳过：上次连接因 reload/断线停止，请在 MCP 面板手动连接。");
+                    McpLog.Warn("UnityMCP 自动连接已跳过：上次连接因 reload/断线停止且未开启自动重连，请在 MCP 面板手动连接。");
                     return;
                 }
 
@@ -259,11 +253,19 @@ namespace MCPForUnity.Editor.Services
                     return;
                 }
 
-                for (int attempt = 1; attempt <= MaxAttempts; attempt++)
+                int connectAttempts = 0;
+                while (connectAttempts < MaxConnectAttempts)
                 {
+                    if (HttpBridgeReloadHandler.IsSuperseded())
+                    {
+                        return;
+                    }
+
+                    // Large VR projects routinely spend 60-150s compiling or importing assets on open.
+                    // Wait for editor readiness WITHOUT consuming connection attempt budget.
                     if (!IsEditorReadyForAutoConnect())
                     {
-                        await DelayBeforeRetryAsync(attempt);
+                        await Task.Delay(CompileWaitPollMs);
                         continue;
                     }
 
@@ -273,11 +275,22 @@ namespace MCPForUnity.Editor.Services
                         return;
                     }
 
-                    // 三态版本判定 + 必要时停旧起新 + 等待就绪（与域重载恢复路径共用同一套逻辑）。
+                    connectAttempts++;
                     bool serverReady = await EnsureServerReadyWithVersionCheckAsync(allowLaunch: true);
                     if (!serverReady)
                     {
-                        await DelayBeforeRetryAsync(attempt);
+                        // Stop retrying immediately if a ForeignServer occupies the port (user must change port or stop it).
+                        var latestProbe = await MCPServiceLocator.Server.ProbeServerHealthAsync();
+                        if (latestProbe.Status == ServerProbeStatus.ForeignServer)
+                        {
+                            McpLog.Warn($"UnityMCP 自动连接已中止：{latestProbe.Details}。请更换端口或停止冲突服务后重试。");
+                            return;
+                        }
+
+                        if (connectAttempts < MaxConnectAttempts)
+                        {
+                            await Task.Delay(RetryDelayMs);
+                        }
                         continue;
                     }
 
@@ -289,7 +302,10 @@ namespace MCPForUnity.Editor.Services
                         return;
                     }
 
-                    await DelayBeforeRetryAsync(attempt);
+                    if (connectAttempts < MaxConnectAttempts)
+                    {
+                        await Task.Delay(RetryDelayMs);
+                    }
                 }
 
                 McpLog.Warn("UnityMCP 自动连接超时：中心 Server 未就绪或 Session 建立失败。");
@@ -305,53 +321,54 @@ namespace MCPForUnity.Editor.Services
         }
 
         /// <summary>
-        /// 三态版本判定 + 必要时停旧起新 + 等待就绪，供自动连接循环与域重载恢复路径共用。
-        /// allowLaunch=false 时不在"Server 未运行"的情况下主动拉起（尊重手动管理模式），
-        /// 但"运行中 + 本项目启动 + 版本明确过旧"的停旧起新仍执行（升级自愈，非冷启动）。
-        /// 返回 true 表示 Server 可用（含"非本项目启动但复用"与"Unknown 等待就绪"的情形）。
+        /// Flavor-aware health probe + automatic upgrade of older Sora servers + wait-for-ready.
+        /// Never downgrades a newer Sora server and never connects to or kills a ForeignServer.
         /// </summary>
         internal static async Task<bool> EnsureServerReadyWithVersionCheckAsync(bool allowLaunch)
         {
-            bool serverReady = MCPServiceLocator.Server.IsLocalHttpServerRunning();
-            if (serverReady)
+            var probe = await MCPServiceLocator.Server.ProbeServerHealthAsync();
+
+            if (probe.Status == ServerProbeStatus.Compatible)
             {
-                var versionCheck = await Task.Run(() => MCPServiceLocator.Server.CheckRunningServerVersion());
-                if (versionCheck == ServerVersionCheck.Mismatch
-                    && await Task.Run(() => MCPServiceLocator.Server.IsRunningServerOwnedByThisProject()))
-                {
-                    // 本项目启动的 Server 版本明确过旧：置为未就绪，进入下方 launch 分支停旧起新
-                    serverReady = false;
-                }
-                else if (versionCheck == ServerVersionCheck.Mismatch)
-                {
-                    // 非本项目启动：不杀（中心 Server 多项目共享，滚动升级期版本偏斜属常态）
-                    McpLog.Warn("中心 MCP HTTP Server 由其他项目启动且版本不一致，保留现有 Server（服务端会继续服务并自报版本偏斜）；如需统一请从启动它的项目升级或手动重启。");
-                }
-                // Unknown（探针失败/未就绪）：保持 serverReady=true，让后续连接/重试等它就绪，不进停杀路径
+                return true;
             }
-            else if (!allowLaunch)
+
+            if (probe.Status == ServerProbeStatus.ServerNewer)
+            {
+                McpLog.Info(probe.Details);
+                return true;
+            }
+
+            if (probe.Status == ServerProbeStatus.ForeignServer)
+            {
+                McpLog.Warn($"端口冲突（拒绝假连接）：{probe.Details}");
+                return false;
+            }
+
+            if (probe.Status == ServerProbeStatus.Unknown)
+            {
+                // Server may still be starting up; wait briefly before deciding.
+                return await WaitForServerReadyAsync(TimeSpan.FromSeconds(8));
+            }
+
+            // NotRunning or ServerOlder:
+            if (probe.Status == ServerProbeStatus.NotRunning && !allowLaunch)
             {
                 return false;
             }
 
-            if (!serverReady)
+            // StartLocalHttpServerQuiet is thread-safe and handles cross-process locking,
+            // auto-upgrading older Sora servers, shared deployment, and detached launch.
+            bool launchRequested = await Task.Run(() => MCPServiceLocator.Server.StartLocalHttpServerQuiet());
+            if (!launchRequested)
             {
-                // 未运行（或本项目启动的版本过旧 Server）时拉起；StartLocalHttpServerQuiet 内部
-                // 会先停掉过旧 Server 再启动，防重入由其自身的端口检查承担。
-                // 探针/停杀/部署/uv 全为阻塞调用，放线程池执行避免卡主线程。
-                bool launchRequested = await Task.Run(() => MCPServiceLocator.Server.StartLocalHttpServerQuiet());
-                if (!launchRequested)
-                {
-                    return false;
-                }
-
-                serverReady = await WaitForServerReadyAsync();
+                return false;
             }
 
-            return serverReady;
+            return await WaitForServerReadyAsync();
         }
 
-        private static bool IsEditorReadyForAutoConnect()
+        internal static bool IsEditorReadyForAutoConnect()
         {
             if (EditorApplication.isCompiling || EditorApplication.isUpdating)
             {
@@ -372,30 +389,30 @@ namespace MCPForUnity.Editor.Services
             return true;
         }
 
-        private static Task DelayBeforeRetryAsync(int attempt)
+        internal static async Task<bool> WaitForServerReadyAsync(TimeSpan? timeoutOverride = null)
         {
-            // 项目启动和 Domain Reload 可能持续数十秒，最后一次失败后无需继续等待。
-            return attempt < MaxAttempts
-                ? Task.Delay(RetryDelayMs)
-                : Task.CompletedTask;
-        }
-
-        private static async Task<bool> WaitForServerReadyAsync()
-        {
-            // 进程拉起后端口绑定需要时间：轮询等待（每 500ms 一次、总计约 30s 上限）。
-            // await Task.Delay 为异步等待（与 DelayBeforeRetryAsync 一致），不阻塞主线程。
+            int timeoutMs = timeoutOverride.HasValue
+                ? (int)timeoutOverride.Value.TotalMilliseconds
+                : ServerReadyTimeoutMs;
             var stopwatch = System.Diagnostics.Stopwatch.StartNew();
-            while (stopwatch.ElapsedMilliseconds < ServerReadyTimeoutMs)
+            while (stopwatch.ElapsedMilliseconds < timeoutMs)
             {
-                if (MCPServiceLocator.Server.IsLocalHttpServerRunning())
+                var probe = await MCPServiceLocator.Server.ProbeServerHealthAsync();
+                if (probe.Status == ServerProbeStatus.Compatible || probe.Status == ServerProbeStatus.ServerNewer)
                 {
                     return true;
+                }
+                if (probe.Status == ServerProbeStatus.ForeignServer)
+                {
+                    return false;
                 }
 
                 await Task.Delay(ServerReadyPollMs);
             }
 
-            return MCPServiceLocator.Server.IsLocalHttpServerRunning();
+            var finalProbe = await MCPServiceLocator.Server.ProbeServerHealthAsync();
+            return finalProbe.Status == ServerProbeStatus.Compatible
+                || finalProbe.Status == ServerProbeStatus.ServerNewer;
         }
     }
 }

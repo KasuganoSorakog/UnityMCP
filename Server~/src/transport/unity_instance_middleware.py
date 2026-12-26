@@ -6,9 +6,13 @@ into the request-scoped state, allowing tools to access it via ctx.get_state("un
 """
 from collections import OrderedDict
 from threading import RLock
+import asyncio
 import json
 import logging
 from typing import Any
+from urllib.parse import urlparse
+from urllib.request import url2pathname
+import uuid
 
 from fastmcp.server.middleware import Middleware, MiddlewareContext
 
@@ -347,6 +351,8 @@ class UnityInstanceMiddleware(Middleware):
     def __init__(self):
         super().__init__()
         self._active_by_key: OrderedDict[str, str] = OrderedDict()
+        self._auto_selected_keys: set[str] = set()
+        self._workspace_roots_by_key: OrderedDict[str, list[str]] = OrderedDict()
         self._lock = RLock()
 
     def get_session_key(self, ctx) -> str | None:
@@ -364,7 +370,7 @@ class UnityInstanceMiddleware(Middleware):
         """Return all stable key aliases for the calling session."""
         return derive_session_keys(extract_request_identity(ctx))
 
-    def set_active_instance(self, ctx, instance_id: str) -> None:
+    def set_active_instance(self, ctx, instance_id: str, *, auto_selected: bool = False) -> None:
         """Store the active instance for this session."""
         keys = self.get_session_keys(ctx)
         if not keys:
@@ -376,8 +382,20 @@ class UnityInstanceMiddleware(Middleware):
             for key in keys:
                 self._active_by_key[key] = instance_id
                 self._active_by_key.move_to_end(key)
+                if auto_selected:
+                    self._auto_selected_keys.add(key)
+                else:
+                    self._auto_selected_keys.discard(key)
                 while len(self._active_by_key) > self._MAX_ACTIVE_KEYS:
-                    self._active_by_key.popitem(last=False)
+                    evicted_key, _ = self._active_by_key.popitem(last=False)
+                    self._auto_selected_keys.discard(evicted_key)
+
+    def _is_auto_selected(self, ctx) -> bool:
+        keys = self.get_session_keys(ctx)
+        if not keys:
+            return False
+        with self._lock:
+            return any(key in self._auto_selected_keys for key in keys)
 
     def get_active_instance(self, ctx) -> str | None:
         """Retrieve the active instance for this session."""
@@ -400,6 +418,58 @@ class UnityInstanceMiddleware(Middleware):
         with self._lock:
             for key in keys:
                 self._active_by_key.pop(key, None)
+                self._auto_selected_keys.discard(key)
+
+    @staticmethod
+    def _uri_to_local_path(uri: Any) -> str | None:
+        text = _clean_string(str(uri) if uri is not None else None)
+        if not text:
+            return None
+        if text.lower().startswith("file://"):
+            parsed = urlparse(text)
+            if parsed.netloc and parsed.netloc.lower() != "localhost":
+                return url2pathname(f"//{parsed.netloc}{parsed.path}")
+            return url2pathname(parsed.path)
+        return text
+
+    async def _collect_workspace_roots(self, ctx) -> list[str]:
+        identity = extract_request_identity(ctx)
+        roots = list(identity.get("codex_workspace_roots") or [])
+        if roots:
+            return roots
+
+        session_key = derive_session_key(identity)
+        if session_key:
+            with self._lock:
+                cached = self._workspace_roots_by_key.get(session_key)
+                if cached is not None:
+                    self._workspace_roots_by_key.move_to_end(session_key)
+                    return list(cached)
+
+        session_obj = getattr(ctx, "session", None)
+        list_roots_fn = getattr(session_obj, "list_roots", None)
+        if callable(list_roots_fn):
+            try:
+                result = await asyncio.wait_for(list_roots_fn(), timeout=1.0)
+                raw_roots = getattr(result, "roots", None)
+                if raw_roots is None and isinstance(result, (list, tuple)):
+                    raw_roots = result
+                for item in raw_roots or ():
+                    uri = getattr(item, "uri", item)
+                    local_path = self._uri_to_local_path(uri)
+                    if local_path and local_path not in roots:
+                        roots.append(local_path)
+            except Exception:
+                logger.debug("MCP roots/list probe unavailable for workspace auto-matching", exc_info=True)
+
+        if session_key and roots:
+            with self._lock:
+                self._workspace_roots_by_key[session_key] = list(roots)
+                self._workspace_roots_by_key.move_to_end(session_key)
+                while len(self._workspace_roots_by_key) > self._MAX_ACTIVE_KEYS:
+                    self._workspace_roots_by_key.popitem(last=False)
+
+        return roots
 
     async def _maybe_autoselect_instance(self, ctx) -> str | None:
         """
@@ -428,7 +498,7 @@ class UnityInstanceMiddleware(Middleware):
                     if len(ids) == 1:
                         chosen = ids[0]
                         try:
-                            self.set_active_instance(ctx, chosen)
+                            self.set_active_instance(ctx, chosen, auto_selected=True)
                         except ValueError:
                             logger.debug(
                                 "Auto-selected %s for this request only; no stable session key available",
@@ -439,6 +509,24 @@ class UnityInstanceMiddleware(Middleware):
                             chosen,
                         )
                         return chosen
+                    if len(ids) > 1 and callable(getattr(PluginHub, "match_sessions_by_workspace", None)):
+                        roots = await self._collect_workspace_roots(ctx)
+                        if roots:
+                            matched = await PluginHub.match_sessions_by_workspace(roots)
+                            if len(matched) == 1:
+                                chosen = matched[0]
+                                try:
+                                    self.set_active_instance(ctx, chosen, auto_selected=True)
+                                except ValueError:
+                                    logger.debug(
+                                        "Workspace-matched %s for this request only; no stable session key available",
+                                        chosen,
+                                    )
+                                logger.info(
+                                    "Auto-selected Unity instance %s by workspace root match",
+                                    chosen,
+                                )
+                                return chosen
                 except (ConnectionError, ValueError, KeyError, TimeoutError, AttributeError) as exc:
                     logger.debug(
                         "PluginHub auto-select probe failed (%s); falling back to stdio",
@@ -466,7 +554,7 @@ class UnityInstanceMiddleware(Middleware):
                     if len(ids) == 1:
                         chosen = ids[0]
                         try:
-                            self.set_active_instance(ctx, chosen)
+                            self.set_active_instance(ctx, chosen, auto_selected=True)
                         except ValueError:
                             logger.debug(
                                 "Auto-selected %s for this request only; no stable session key available",
@@ -532,10 +620,41 @@ class UnityInstanceMiddleware(Middleware):
         )
         is_selection_management = is_selection_tool or is_selection_resource
 
+        arguments = getattr(message, "arguments", None)
+        explicit_instance = (
+            _clean_string(arguments.get("unity_instance"))
+            if isinstance(arguments, dict)
+            else None
+        )
+
+        # If the caller explicitly targeted a Unity instance on this tool call,
+        # never let a stale stored active_instance block it.
+        if explicit_instance:
+            session_id: str | None = None
+            if (
+                not is_selection_management
+                and PluginHub.is_configured()
+                and self._is_http_transport()
+            ):
+                try:
+                    session_id = await PluginHub._resolve_session_id(explicit_instance)
+                except Exception as exc:
+                    if isinstance(exc, (SystemExit, KeyboardInterrupt)):
+                        raise
+                    wait_fn = getattr(PluginHub, "wait_for_reconnect", None)
+                    if callable(wait_fn) and tool_name not in {"ping", "get_editor_state", "health"}:
+                        session_id = await wait_fn(explicit_instance)
+                    if session_id is None:
+                        await self._raise_unreachable_error(explicit_instance, exc)
+            ctx.set_state("unity_instance", explicit_instance)
+            if session_id is not None:
+                ctx.set_state("unity_session_id", session_id)
+            return
+
         active_instance = self.get_active_instance(ctx)
-        # Only HTTP transport may clear an unreachable selection here: in stdio
+        # Only HTTP transport may guard an unreachable selection here: in stdio
         # mode PluginHub is also configured but its registry stays empty, which
-        # would wrongly wipe an explicitly chosen instance.
+        # would wrongly reject an explicitly chosen instance.
         if (
             active_instance
             and not is_selection_management
@@ -547,33 +666,48 @@ class UnityInstanceMiddleware(Middleware):
             except Exception as exc:
                 if isinstance(exc, (SystemExit, KeyboardInterrupt)):
                     raise
-                # Fork fix (multi-project safety): a stored selection that is
-                # briefly unreachable (domain reload, sweeper grace window) must
-                # NOT be cleared and re-routed to whatever project happens to be
-                # the only one online — that would silently execute mutation
-                # commands on the WRONG project and persist the wrong selection.
-                # Keep the selection and fail this request as retryable instead.
-                # (Note: NoUnitySessionError also lands here; we deliberately do
-                # NOT auto-clear on it, because a domain-reload reconnect window
-                # looks identical at resolve time and clearing would let the next
-                # call autoselect a different sole-online project.)
-                logger.info(
-                    "Stored active Unity instance %s is temporarily unreachable (%s); keeping selection and failing request as retryable",
-                    active_instance,
-                    type(exc).__name__,
+                disconnect_info = None
+                get_disc_fn = getattr(PluginHub, "get_disconnect_info", None)
+                if callable(get_disc_fn):
+                    disconnect_info = await get_disc_fn(active_instance)
+                disconnect_reason = (
+                    getattr(disconnect_info, "last_disconnect_reason", None)
+                    if disconnect_info is not None
+                    else None
                 )
-                raise PluginDisconnectedError(
-                    f"Unity instance '{active_instance}' is temporarily unreachable "
-                    "(likely reconnecting); stored selection kept. "
-                    "This request is safe to retry shortly (retryable). "
-                    "If the project was closed permanently, call set_active_instance "
-                    "to switch to another running project.",
-                    code="unity_instance_unreachable",
-                    category="session",
-                    retryable=True,
-                    retry_after_ms=2000,
-                    hint="retry",
-                ) from exc
+                if disconnect_reason in {"editor_shutdown", "manual_disconnect"}:
+                    if self._is_auto_selected(ctx):
+                        logger.info(
+                            "Auto-selected Unity instance %s disconnected (%s); clearing selection for fresh auto-match",
+                            active_instance,
+                            disconnect_reason,
+                        )
+                        self.clear_active_instance(ctx)
+                        active_instance = None
+                    else:
+                        await self._raise_unreachable_error(
+                            active_instance,
+                            exc,
+                            disconnect_reason=disconnect_reason,
+                        )
+                else:
+                    recovered = None
+                    wait_fn = getattr(PluginHub, "wait_for_reconnect", None)
+                    if callable(wait_fn) and tool_name not in {"ping", "get_editor_state", "health"}:
+                        recovered = await wait_fn(active_instance)
+                    if recovered is None:
+                        # Fork fix (multi-project safety): a stored selection that is
+                        # briefly unreachable (domain reload, sweeper grace window) must
+                        # NOT be cleared and re-routed to whatever project happens to be
+                        # the only one online — that would silently execute mutation
+                        # commands on the WRONG project and persist the wrong selection.
+                        # Keep the selection and fail this request as retryable instead.
+                        logger.info(
+                            "Stored active Unity instance %s is temporarily unreachable (%s); keeping selection and failing request as retryable",
+                            active_instance,
+                            type(exc).__name__,
+                        )
+                        await self._raise_unreachable_error(active_instance, exc)
         if not active_instance:
             active_instance = await self._maybe_autoselect_instance(ctx)
         if active_instance:
@@ -618,6 +752,47 @@ class UnityInstanceMiddleware(Middleware):
             if session_id is not None:
                 ctx.set_state("unity_session_id", session_id)
 
+    async def _raise_unreachable_error(
+        self,
+        instance: str,
+        exc: Exception,
+        *,
+        disconnect_reason: str | None = None,
+    ) -> None:
+        online: list[dict[str, Any]] = []
+        describe_fn = getattr(PluginHub, "describe_online_instances", None)
+        if callable(describe_fn):
+            try:
+                online = await describe_fn()
+            except Exception:
+                online = []
+        online_suffix = (
+            f" Currently online: {', '.join(item['instance'] for item in online)}."
+            if online
+            else ""
+        )
+        if disconnect_reason in {"editor_shutdown", "manual_disconnect"}:
+            raise PluginDisconnectedError(
+                f"Unity instance '{instance}' disconnected ({disconnect_reason}) and is not reconnecting."
+                f"{online_suffix} Call set_active_instance to switch to another running project.",
+                code="unity_editor_closed",
+                category="session",
+                retryable=False,
+                hint="select_instance" if online else "manual_connect",
+            ) from exc
+        raise PluginDisconnectedError(
+            f"Unity instance '{instance}' is temporarily unreachable "
+            "(likely reconnecting); stored selection kept. "
+            "This request is safe to retry shortly (retryable). "
+            "If the project was closed permanently, call set_active_instance "
+            f"to switch to another running project.{online_suffix}",
+            code="unity_instance_unreachable",
+            category="session",
+            retryable=True,
+            retry_after_ms=2000,
+            hint="retry",
+        ) from exc
+
     async def on_call_tool(self, context: MiddlewareContext, call_next):
         """Inject active Unity instance into tool context if available.
 
@@ -638,11 +813,10 @@ class UnityInstanceMiddleware(Middleware):
                 return await call_next(context)
             owner_key = self.get_session_key(context.fastmcp_context)
             if not owner_key:
-                return _classified_tool_result(InstanceBusyError({
-                    "success": False, "code": "mcp_session_identity_required",
-                    "category": "session", "retryable": False,
-                    "error": "A stable MCP client session is required for Unity write coordination.",
-                }))
+                # Stateless/proxy MCP clients (e.g., hubs that omit client_id/session_id)
+                # fall back to an ephemeral call-scoped key so concurrent writes are still
+                # serialized without blocking the caller permanently.
+                owner_key = f"ephemeral:{uuid.uuid4().hex}"
             ctx = context.fastmcp_context
             get_state = getattr(ctx, "get_state", None)
             selected = get_state("unity_instance") if callable(get_state) else None

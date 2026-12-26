@@ -4,9 +4,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mcpforunityserver"
-version = "20261108.0.0"
-description = "Project-local MCP for Unity server with central multi-project routing hardening."
-requires-python = ">=3.11"
+version = "20261226.0.0"
+description = "Shared central MCP for Unity server (Sora Unity MCP) with dual-loopback binding, flavor isolation, and multi-project routing hardening."
+requires-python = ">=3.11,<3.15"
 dependencies = [
   "fastmcp==2.14.1",
   "mcp>=1.16.0",

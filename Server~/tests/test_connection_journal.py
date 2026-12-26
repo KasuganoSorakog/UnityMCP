@@ -14,7 +14,7 @@ def test_windows_log_directory_uses_local_app_data(monkeypatch, tmp_path):
     monkeypatch.setattr("core.logging_config.os.name", "nt")
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     monkeypatch.delenv("UNITY_MCP_LOG_DIR", raising=False)
-    assert get_log_directory() == tmp_path / "UnityMCP" / "Logs"
+    assert get_log_directory() == tmp_path / "SoraUnityMCP" / "Logs"
 
 
 def test_log_directory_override_wins(monkeypatch, tmp_path):

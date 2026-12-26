@@ -57,10 +57,12 @@ namespace MCPForUnity.Editor.Windows.Components.Connection
 
         private bool connectionToggleInProgress;
         private bool httpServerToggleInProgress;
+        private bool localServerProbeInProgress;
         private Task verificationTask;
         private string lastHealthStatus;
         private double lastLocalServerRunningPollTime;
         private bool lastLocalServerRunning;
+        private ServerProbeResult lastLocalServerProbe;
 
         // Health status constants
         private const string HealthStatusUnknown = "未知";
@@ -202,7 +204,7 @@ namespace MCPForUnity.Editor.Windows.Components.Connection
                 
                 // Clear any stale resume flags when user manually changes transport
                 try { EditorPrefs.DeleteKey(EditorPrefKeys.ResumeStdioAfterReload); } catch { }
-                try { EditorPrefs.DeleteKey(EditorPrefKeys.ResumeHttpAfterReload); } catch { }
+                McpProjectRuntimeState.SetResumeHttpAfterReload(false);
 
                 if (useHttp)
                 {
@@ -376,11 +378,7 @@ namespace MCPForUnity.Editor.Windows.Components.Connection
             if (isRunning)
             {
                 // Show instance name (project folder name) for better identification in multi-instance scenarios.
-                // Defensive: handle edge cases where path parsing might return null/empty.
-                string projectDir = System.IO.Path.GetDirectoryName(Application.dataPath);
-                string instanceName = !string.IsNullOrEmpty(projectDir) 
-                    ? System.IO.Path.GetFileName(projectDir) 
-                    : "Unity";
+                string instanceName = ProjectIdentityUtility.GetProjectName();
                 if (string.IsNullOrEmpty(instanceName)) instanceName = "Unity";
                 connectionStatusLabel.text = $"Session 已连接（{instanceName}）";
                 statusIndicator.RemoveFromClassList("disconnected");
@@ -394,17 +392,27 @@ namespace MCPForUnity.Editor.Windows.Components.Connection
             }
             else
             {
+                bool isForeignConflict = showLocalServerControls
+                    && lastLocalServerProbe != null
+                    && lastLocalServerProbe.Status == ServerProbeStatus.ForeignServer;
                 // Check if we're resuming the stdio bridge after a domain reload.
-            // During this brief window, show a restoring state to avoid UI flicker.
+                // During this brief window, show a restoring state to avoid UI flicker.
                 bool isStdioResuming = stdioSelected 
                     && EditorPrefs.GetBool(EditorPrefKeys.ResumeStdioAfterReload, false);
 
                 if (isStdioResuming)
                 {
                     connectionStatusLabel.text = "正在恢复...";
-                    // Keep the indicator in a neutral/transitional state
                     statusIndicator.RemoveFromClassList("connected");
                     statusIndicator.RemoveFromClassList("disconnected");
+                    connectionToggleButton.text = "启动 Session";
+                    connectionToggleButton.SetEnabled(false);
+                }
+                else if (isForeignConflict)
+                {
+                    connectionStatusLabel.text = "端口冲突（检测到其他服务，请换端口）";
+                    statusIndicator.RemoveFromClassList("connected");
+                    statusIndicator.AddToClassList("disconnected");
                     connectionToggleButton.text = "启动 Session";
                     connectionToggleButton.SetEnabled(false);
                 }
@@ -483,7 +491,7 @@ namespace MCPForUnity.Editor.Windows.Components.Connection
                 httpServerCommandField.tooltip = command;
                 if (httpServerCommandHint != null)
                 {
-                    httpServerCommandHint.text = "这是当前项目的私有本地 Server 启动命令；需要手动启动时可复制到终端执行。";
+                    httpServerCommandHint.text = "这是本机共享中心 Server 启动命令；需要手动启动时可复制到终端执行。";
                 }
                 if (copyHttpServerCommandButton != null)
                 {
@@ -537,25 +545,16 @@ namespace MCPForUnity.Editor.Windows.Components.Connection
             bool canStartLocalServer = httpLocalSelected && MCPServiceLocator.Server.IsLocalUrl();
             bool localServerRunning = false;
 
-            // Avoid running expensive port/PID checks every UI tick.
+            // Non-blocking async /health probe (never blocks Unity main thread with netstat/wmic
+            // and never short-circuits from sessionConnected, so dead/restarted servers are detected).
             if (httpLocalSelected)
             {
                 double now = EditorApplication.timeSinceStartup;
-                bool sessionConnected = MCPServiceLocator.TransportManager
-                    .GetState(TransportMode.Http)
-                    .IsConnected;
-
-                if (sessionConnected)
-                {
-                    // A registered HTTP session is stronger evidence than another blocking
-                    // netstat probe, and this is the normal steady state while the panel is open.
-                    lastLocalServerRunning = true;
-                    lastLocalServerRunningPollTime = now;
-                }
-                else if ((now - lastLocalServerRunningPollTime) > LocalServerPollIntervalSeconds || httpServerToggleInProgress)
+                if (!localServerProbeInProgress &&
+                    ((now - lastLocalServerRunningPollTime) > LocalServerPollIntervalSeconds || httpServerToggleInProgress))
                 {
                     lastLocalServerRunningPollTime = now;
-                    lastLocalServerRunning = MCPServiceLocator.Server.IsLocalHttpServerRunning();
+                    _ = PollLocalServerHealthAsync();
                 }
                 localServerRunning = lastLocalServerRunning;
             }
@@ -564,17 +563,40 @@ namespace MCPForUnity.Editor.Windows.Components.Connection
             // Session lifecycle is handled by the separate connectionToggleButton.
             bool shouldShowStop = localServerRunning;
             startHttpServerButton.text = shouldShowStop ? "停止 Server" : "启动 Server";
-            // Note: Server logs may contain transient HTTP 400s on /mcp during startup probing and
-            // CancelledError stack traces on shutdown when streaming requests are cancelled; this is expected.
             startHttpServerButton.EnableInClassList("server-running", localServerRunning);
             startHttpServerButton.SetEnabled(
                 !httpServerToggleInProgress && (shouldShowStop || canStartLocalServer));
+            string conflictTooltip = lastLocalServerProbe?.Status == ServerProbeStatus.ForeignServer
+                ? lastLocalServerProbe.Details
+                : string.Empty;
             startHttpServerButton.tooltip = httpLocalSelected
-                ? (canStartLocalServer ? string.Empty : "HTTP Local 需要 localhost URL（localhost/127.0.0.1/0.0.0.0/::1）。")
+                ? (!string.IsNullOrEmpty(conflictTooltip)
+                    ? conflictTooltip
+                    : (canStartLocalServer ? string.Empty : "HTTP Local 需要本机地址（127.0.0.1/localhost/0.0.0.0/::1）。"))
                 : string.Empty;
 
             // Stop button is no longer used; it may be null depending on UXML version.
             stopHttpServerButton?.SetEnabled(false);
+        }
+
+        private async Task PollLocalServerHealthAsync()
+        {
+            if (localServerProbeInProgress) return;
+            localServerProbeInProgress = true;
+            try
+            {
+                var probe = await MCPServiceLocator.Server.ProbeServerHealthAsync();
+                lastLocalServerProbe = probe;
+                lastLocalServerRunning = probe.IsSoraServerRunning;
+            }
+            catch
+            {
+                lastLocalServerRunning = false;
+            }
+            finally
+            {
+                localServerProbeInProgress = false;
+            }
         }
 
         private void RefreshHttpUi()
@@ -643,56 +665,28 @@ namespace MCPForUnity.Editor.Windows.Components.Connection
 
         private async Task TryAutoStartSessionAsync()
         {
-            // Wait briefly for the HTTP server to become ready, then start the session.
-            // This is called when THIS instance starts the server (not when detecting an external server).
+            // Wait asynchronously for the freshly launched HTTP server to pass /health,
+            // then establish and verify the WebSocket session.
             var bridgeService = MCPServiceLocator.Bridge;
-            // Windows/dev mode may take much longer due to uv package resolution, fresh downloads, antivirus scans, etc.
-            const int maxAttempts = 1;
-            // Use shorter delays initially, then longer delays to allow server startup
-            var shortDelay = TimeSpan.FromMilliseconds(500);
-            var longDelay = TimeSpan.FromSeconds(3);
-
-            for (int attempt = 0; attempt < maxAttempts; attempt++)
+            bool ready = await CentralServerAutoConnect.WaitForServerReadyAsync(TimeSpan.FromSeconds(30));
+            if (ready)
             {
-                var delay = attempt < 6 ? shortDelay : longDelay;
-
-                // Check if server is actually accepting connections
-                bool serverDetected = MCPServiceLocator.Server.IsLocalHttpServerRunning();
-
-                if (serverDetected)
+                for (int attempt = 0; attempt < 5; attempt++)
                 {
-                    // Server detected - try to connect
                     bool started = await bridgeService.StartAsync();
                     if (started)
                     {
+                        await PollLocalServerHealthAsync();
                         await VerifyBridgeConnectionAsync();
                         UpdateConnectionStatus();
                         return;
                     }
-                }
-                else if (attempt >= 20)
-                {
-                    // After many attempts without detection, try connecting anyway as a last resort.
-                    // This handles cases where process detection fails but the server is actually running.
-                    // Only try once every 3 attempts to avoid spamming connection errors (at attempts 20, 23, 26, 29).
-                    if ((attempt - 20) % 3 != 0) continue;
-                    
-                    bool started = await bridgeService.StartAsync();
-                    if (started)
-                    {
-                        await VerifyBridgeConnectionAsync();
-                        UpdateConnectionStatus();
-                        return;
-                    }
-                }
-
-                if (attempt < maxAttempts - 1)
-                {
-                    await Task.Delay(delay);
+                    await Task.Delay(1000);
                 }
             }
 
-            McpLog.Warn("HTTP Server 启动后未能自动连接 Session。");
+            await PollLocalServerHealthAsync();
+            McpLog.Warn("HTTP Server 启动后未能自动连接 Session，请查看 Console 或共享启动日志。");
         }
 
         private void PersistUnityPortFromField()

@@ -56,6 +56,22 @@ class RegisterToolsMessage(BaseModel):
 class PongMessage(BaseModel):
     type: str = "pong"
     session_id: str | None = None
+    project_hash: str | None = None
+    seq: int | None = None
+    expect_ack: bool | None = None
+
+
+class GoodbyeMessage(BaseModel):
+    """Sent by the Unity plugin right before an intentional disconnect.
+
+    Distinguishes expected short reloads ('domain_reload') from permanent
+    closures ('editor_shutdown' / 'manual_disconnect') so the hub can decide
+    whether to wait briefly for reconnect or fail fast with available instances.
+    """
+
+    type: str = "goodbye"
+    session_id: str | None = None
+    reason: str = "manual_disconnect"
 
 
 class CommandResultMessage(BaseModel):

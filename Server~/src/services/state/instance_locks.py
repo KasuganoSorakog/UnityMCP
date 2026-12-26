@@ -17,6 +17,7 @@ class _Lease:
     expires_monotonic: float
     active_calls: int = 0
     updated_at: str = ""
+    claimed: bool = False
 
 
 class InstanceBusyError(RuntimeError):
@@ -48,6 +49,7 @@ class InstanceWriteLocks:
             "project_hash": project_hash,
             "instance": lease.instance,
             "owner": lease.owner,
+            "claimed": lease.claimed,
             "expires_at": self._expiry(lease),
             "ttl_seconds": lease.ttl_seconds,
             "active_calls": lease.active_calls,
@@ -84,12 +86,13 @@ class InstanceWriteLocks:
                 return self._conflict(project_hash, lease)
             now = time.monotonic()
             if lease is None:
-                lease = _Lease(instance, owner_key, owner, ttl_seconds, now + ttl_seconds)
+                lease = _Lease(instance, owner_key, owner, ttl_seconds, now + ttl_seconds, claimed=True)
                 self._leases[project_hash] = lease
             else:
                 lease.instance = instance
                 lease.owner = owner
                 lease.ttl_seconds = ttl_seconds
+                lease.claimed = True
                 lease.expires_monotonic = max(lease.expires_monotonic, now + ttl_seconds)
             lease.updated_at = self._now()
             return {"success": True, "data": {"lock": self._public(project_hash, lease)}}
@@ -125,7 +128,19 @@ class InstanceWriteLocks:
             else:
                 lease = candidate
                 if lease is None:
-                    lease = _Lease(instance, owner_key, owner_key, 300.0, time.monotonic() + 300.0)
+                    # Implicit call-scoped guard: blocks overlapping writes from
+                    # other sessions while this call is in flight, and is released
+                    # immediately when active_calls returns to 0 so reconnecting
+                    # HTTP clients or new chat tabs never self-lock for 5 minutes.
+                    lease = _Lease(
+                        instance,
+                        owner_key,
+                        owner_key,
+                        30.0,
+                        time.monotonic() + 30.0,
+                        updated_at=self._now(),
+                        claimed=False,
+                    )
                     self._leases[project_hash] = lease
                 lease.active_calls += 1
                 lease.expires_monotonic = max(lease.expires_monotonic, time.monotonic() + lease.ttl_seconds)
@@ -136,7 +151,11 @@ class InstanceWriteLocks:
         finally:
             async with self._guard:
                 lease.active_calls = max(0, lease.active_calls - 1)
-                lease.expires_monotonic = time.monotonic() + lease.ttl_seconds
+                if not lease.claimed and lease.active_calls == 0:
+                    if self._leases.get(project_hash) is lease:
+                        del self._leases[project_hash]
+                else:
+                    lease.expires_monotonic = time.monotonic() + lease.ttl_seconds
 
     async def status(self, project_hash: str | None = None) -> dict[str, Any]:
         async with self._guard:

@@ -115,7 +115,11 @@ namespace MCPForUnity.Editor.Windows.Components.Settings
             UpdateValidationDescription();
 
             advancedSettingsFoldout.value = false;
-            gitUrlOverride.value = EditorPrefs.GetString(EditorPrefKeys.GitUrlOverride, "");
+            var projectSettings = McpProjectSettings.Load();
+            string storedCustomServer = !string.IsNullOrWhiteSpace(projectSettings.CustomServerSource)
+                ? projectSettings.CustomServerSource
+                : EditorPrefs.GetString(EditorPrefKeys.GitUrlOverride, "");
+            gitUrlOverride.value = storedCustomServer;
             EditorPrefs.DeleteKey(EditorPrefKeys.DevModeForceServerRefresh);
             devModeForceRefreshToggle.value = false;
             devModeForceRefreshToggle.style.display = DisplayStyle.None;
@@ -149,10 +153,12 @@ namespace MCPForUnity.Editor.Windows.Components.Settings
                 if (string.IsNullOrEmpty(url))
                 {
                     EditorPrefs.DeleteKey(EditorPrefKeys.GitUrlOverride);
+                    McpProjectSettings.SetCustomServerSource(string.Empty);
                 }
                 else
                 {
                     EditorPrefs.SetString(EditorPrefKeys.GitUrlOverride, url);
+                    McpProjectSettings.SetCustomServerSource(url);
                 }
                 OnGitUrlChanged?.Invoke();
                 OnHttpServerCommandUpdateRequested?.Invoke();
@@ -162,6 +168,7 @@ namespace MCPForUnity.Editor.Windows.Components.Settings
             {
                 gitUrlOverride.value = string.Empty;
                 EditorPrefs.DeleteKey(EditorPrefKeys.GitUrlOverride);
+                McpProjectSettings.SetCustomServerSource(string.Empty);
                 OnGitUrlChanged?.Invoke();
                 OnHttpServerCommandUpdateRequested?.Invoke();
             };
@@ -226,7 +233,10 @@ namespace MCPForUnity.Editor.Windows.Components.Settings
                 uvxPathStatus.AddToClassList("valid");
             }
 
-            gitUrlOverride.value = EditorPrefs.GetString(EditorPrefKeys.GitUrlOverride, "");
+            var projectSettings = McpProjectSettings.Load();
+            gitUrlOverride.value = !string.IsNullOrWhiteSpace(projectSettings.CustomServerSource)
+                ? projectSettings.CustomServerSource
+                : EditorPrefs.GetString(EditorPrefKeys.GitUrlOverride, "");
             EditorPrefs.DeleteKey(EditorPrefKeys.DevModeForceServerRefresh);
             devModeForceRefreshToggle.value = false;
             UpdateDeploymentSection();
@@ -235,13 +245,9 @@ namespace MCPForUnity.Editor.Windows.Components.Settings
         private void UpdateVersionLabel()
         {
             string currentVersion = AssetPathUtility.GetPackageVersion();
-            int versionSeparatorIndex = currentVersion.IndexOf('.');
-            string displayVersion = versionSeparatorIndex > 0
-                ? currentVersion.Substring(0, versionSeparatorIndex)
-                : currentVersion;
-            versionLabel.text = $"v{displayVersion}（私有定制版）";
+            versionLabel.text = $"v{currentVersion}（Sora Unity MCP）";
             versionLabel.style.color = StyleKeyword.Null;
-            versionLabel.tooltip = "当前为项目内私有定制版本，已关闭远端版本检查和自动升级提示。";
+            versionLabel.tooltip = $"共享运行时目录：{ServerDeploymentService.GetSharedServerPath()}";
         }
 
         private void UpdateValidationDescription()
@@ -272,6 +278,7 @@ namespace MCPForUnity.Editor.Windows.Components.Settings
                 try
                 {
                     MCPServiceLocator.Paths.SetUvxPathOverride(picked);
+                    ServerManagementService.RefreshCachedUvxPath();
                     UpdatePathOverrides();
                     McpLog.Info($"uvx 路径已设置为: {picked}");
                 }
@@ -285,6 +292,7 @@ namespace MCPForUnity.Editor.Windows.Components.Settings
         private void OnClearUvxClicked()
         {
             MCPServiceLocator.Paths.ClearUvxPathOverride();
+            ServerManagementService.RefreshCachedUvxPath();
             UpdatePathOverrides();
             McpLog.Info("uvx 路径覆盖已清除");
         }
@@ -296,6 +304,7 @@ namespace MCPForUnity.Editor.Windows.Components.Settings
             {
                 gitUrlOverride.value = picked;
                 EditorPrefs.SetString(EditorPrefKeys.GitUrlOverride, picked);
+                McpProjectSettings.SetCustomServerSource(picked);
                 OnGitUrlChanged?.Invoke();
                 OnHttpServerCommandUpdateRequested?.Invoke();
                 McpLog.Info($"本地 Server 源码目录已设置为: {picked}");

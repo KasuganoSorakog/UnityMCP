@@ -33,6 +33,7 @@ namespace MCPForUnity.Editor.Services
         private const double MinUpdateIntervalSeconds = 0.25;
 
         private static JObject _cached;
+        private static string _cachedActiveSceneIdentifier = string.Empty;
 
         private sealed class EditorStateSnapshot
         {
@@ -311,6 +312,7 @@ namespace MCPForUnity.Editor.Services
             var scene = EditorSceneManager.GetActiveScene();
             string scenePath = string.IsNullOrEmpty(scene.path) ? null : scene.path;
             string sceneGuid = !string.IsNullOrEmpty(scenePath) ? AssetDatabase.AssetPathToGUID(scenePath) : null;
+            _cachedActiveSceneIdentifier = !string.IsNullOrEmpty(scenePath) ? scenePath : (scene.name ?? string.Empty);
 
             bool testsRunning = TestRunStatus.IsRunning;
             var testsMode = TestRunStatus.Mode?.ToString();
@@ -435,6 +437,14 @@ namespace MCPForUnity.Editor.Services
 
                 return (JObject)_cached.DeepClone();
             }
+        }
+
+        /// <summary>
+        /// Thread-safe cached active scene path/name for background WebSocket registration.
+        /// </summary>
+        internal static string GetCachedActiveSceneIdentifier()
+        {
+            return _cachedActiveSceneIdentifier ?? string.Empty;
         }
     }
 }

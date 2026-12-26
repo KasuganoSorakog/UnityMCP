@@ -149,21 +149,25 @@ namespace MCPForUnity.Editor.Helpers
         }
 
         /// <summary>
-        /// Gets the package source for the MCP server (used with uvx --from).
-        /// Private builds default to the project-local server under Tools/MCPForUnityServer.
+        /// Gets the package source for the MCP server (used with uv / uvx).
+        /// Defaults to the machine-wide shared runtime directory (e.g. %LOCALAPPDATA%/SoraUnityMCP/Server).
         /// </summary>
-        /// <returns>Local server source path, custom source, or null when no private server source is available.</returns>
+        /// <returns>Shared server runtime path, custom override path, or project-local path when configured.</returns>
         public static string GetMcpServerPackageSource()
         {
             return McpProjectSettings.GetServerPackageSource(() =>
             {
-                string sourceOverride = EditorPrefs.GetString(EditorPrefKeys.GitUrlOverride, "");
-                if (!string.IsNullOrEmpty(sourceOverride))
+                try
                 {
-                    return sourceOverride;
+                    string sourceOverride = EditorPrefs.GetString(EditorPrefKeys.GitUrlOverride, "");
+                    if (!string.IsNullOrEmpty(sourceOverride))
+                    {
+                        return sourceOverride;
+                    }
                 }
+                catch { }
 
-                return null;
+                return ServerDeploymentService.GetSharedServerPath();
             });
         }
 
@@ -194,13 +198,13 @@ namespace MCPForUnity.Editor.Helpers
 
             if (string.IsNullOrWhiteSpace(source))
             {
-                error = "未找到本地 MCP Server 源码。请确认项目下存在 Tools/MCPForUnityServer，或在高级设置中指定本地 Server 目录。";
+                error = "未找到本地 MCP Server 源码目录，请在高级设置中检查 Server 目录配置。";
                 return false;
             }
 
             if (!IsLocalPathLike(source))
             {
-                error = $"私有化版本不允许使用远端 Server 源: {source}";
+                error = $"仅支持本地 Server 目录，不接受远端源: {source}";
                 return false;
             }
 

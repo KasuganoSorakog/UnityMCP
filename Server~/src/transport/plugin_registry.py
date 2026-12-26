@@ -6,9 +6,31 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 
 import asyncio
+import os
+import re
 
 from models.models import ToolDefinitionModel
 from services.state.connection_journal import ConnectionJournal
+
+
+_WINDOWS_DRIVE_RE = re.compile(r"^[a-zA-Z]:[/\\]")
+
+
+def _normalize_project_path(raw: str | None) -> str | None:
+    """Normalize a local filesystem path for cross-format workspace matching."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    normalized = cleaned.replace("\\", "/")
+    while "//" in normalized and not normalized.startswith("//"):
+        normalized = normalized.replace("//", "/")
+    if len(normalized) > 1:
+        normalized = normalized.rstrip("/")
+    if os.name == "nt" or _WINDOWS_DRIVE_RE.match(normalized):
+        normalized = normalized.lower()
+    return normalized
 
 
 @dataclass(slots=True)
@@ -201,6 +223,61 @@ class PluginRegistry:
                 project_hash: replace(session, tools=dict(session.tools))
                 for project_hash, session in self._disconnected.items()
             }
+
+    async def get_disconnected(self, project_hash: str) -> PluginSession | None:
+        """Return the latest disconnected snapshot for a project hash or unique prefix."""
+        if not project_hash:
+            return None
+        async with self._lock:
+            exact = self._disconnected.get(project_hash)
+            if exact is not None:
+                return replace(exact, tools=dict(exact.tools))
+            if len(project_hash) < 16:
+                prefix = project_hash.lower()
+                matches = [
+                    session
+                    for key, session in self._disconnected.items()
+                    if key.lower().startswith(prefix)
+                ]
+                if len(matches) == 1:
+                    found = matches[0]
+                    return replace(found, tools=dict(found.tools))
+            return None
+
+    async def find_sessions_by_workspace(self, workspace_roots: list[str]) -> list[PluginSession]:
+        """Match connected sessions against MCP client workspace roots.
+
+        Exact path matches take precedence over parent/child containment matches.
+        """
+        norm_roots = [
+            norm for root in (workspace_roots or [])
+            if (norm := _normalize_project_path(root)) is not None
+        ]
+        if not norm_roots:
+            return []
+
+        exact_matches: dict[str, PluginSession] = {}
+        containment_matches: dict[str, PluginSession] = {}
+        async with self._lock:
+            for session in self._sessions.values():
+                norm_project = _normalize_project_path(session.project_path)
+                if not norm_project:
+                    continue
+                for norm_root in norm_roots:
+                    if norm_root == norm_project:
+                        exact_matches[session.project_hash] = session
+                        break
+                    if (
+                        norm_root.startswith(norm_project + "/")
+                        or norm_project.startswith(norm_root + "/")
+                    ):
+                        containment_matches[session.project_hash] = session
+
+        chosen = exact_matches if exact_matches else containment_matches
+        return sorted(
+            chosen.values(),
+            key=lambda item: (item.project_name.lower(), item.project_hash),
+        )
 
 
 __all__ = ["PluginRegistry", "PluginSession"]

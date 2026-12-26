@@ -14,12 +14,12 @@ def get_log_directory() -> Path:
     if os.name == "nt":
         local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
         base = Path(local_app_data) if local_app_data else Path.home() / "AppData" / "Local"
-        return base / "UnityMCP" / "Logs"
+        return base / "SoraUnityMCP" / "Logs"
     if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / "UnityMCP" / "Logs"
+        return Path.home() / "Library" / "Application Support" / "SoraUnityMCP" / "Logs"
     state_home = os.environ.get("XDG_STATE_HOME", "").strip()
     base = Path(state_home).expanduser() if state_home else Path.home() / ".local" / "state"
-    return base / "UnityMCP" / "Logs"
+    return base / "SoraUnityMCP" / "Logs"
 
 
 def add_rotating_file_handler(

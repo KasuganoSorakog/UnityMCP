@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using MCPForUnity.Editor.Constants;
+using MCPForUnity.Editor.Services;
 using Newtonsoft.Json;
 using UnityEditor;
 using UnityEngine;
@@ -15,7 +16,7 @@ namespace MCPForUnity.Editor.Helpers
     public static class HttpEndpointUtility
     {
         private const string PrefKey = EditorPrefKeys.HttpBaseUrl;
-        private const string DefaultBaseUrl = "http://localhost:8080";
+        internal const string DefaultBaseUrl = "http://127.0.0.1:18080";
         private static string testRpcUrlOverride;
 
         public static void OverrideHttpRpcUrlForTesting(string rpcUrl)
@@ -44,7 +45,44 @@ namespace MCPForUnity.Editor.Helpers
         {
             string normalized = NormalizeBaseUrl(userValue);
             McpProjectSettings.SetHttpBaseUrl(normalized);
-            EditorPrefs.SetString(PrefKey, normalized);
+            try { EditorPrefs.SetString(PrefKey, normalized); } catch { }
+        }
+
+        /// <summary>
+        /// Returns true if the URL points to a local loopback host (127.0.0.1, localhost, ::1, 0.0.0.0).
+        /// Used to bypass Windows/macOS system HTTP proxies (e.g. Clash/V2Ray) for local traffic.
+        /// </summary>
+        internal static bool IsLoopbackUrl(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out var uri))
+            {
+                return false;
+            }
+            if (uri.IsLoopback)
+            {
+                return true;
+            }
+            string host = (uri.Host ?? string.Empty).Trim('[', ']');
+            return string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(host, "127.0.0.1", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(host, "::1", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(host, "0.0.0.0", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// Returns a probe-friendly loopback URL: rewrites "localhost" to "127.0.0.1"
+        /// so local HTTP probes avoid Windows IPv6/IPv4 resolution delays or mismatches.
+        /// </summary>
+        internal static string GetLoopbackProbeBaseUrl()
+        {
+            string baseUrl = GetBaseUrl();
+            if (Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri)
+                && string.Equals(uri.Host, "localhost", StringComparison.OrdinalIgnoreCase))
+            {
+                var builder = new UriBuilder(uri) { Host = "127.0.0.1" };
+                return builder.Uri.ToString().TrimEnd('/');
+            }
+            return baseUrl.TrimEnd('/');
         }
 
         /// <summary>
@@ -103,10 +141,12 @@ namespace MCPForUnity.Editor.Helpers
     /// Project-scoped MCP settings. EditorPrefs remain as migration/default fallback.
     /// Kept in this compiled helper file so Unity-generated project files pick it up immediately.
     /// </summary>
+    [InitializeOnLoad]
     internal sealed class McpProjectSettings
     {
         private const string SettingsPath = "ProjectSettings/MCPForUnitySettings.json";
-        private const string DefaultBaseUrl = "http://localhost:8080";
+        private const string DefaultBaseUrl = HttpEndpointUtility.DefaultBaseUrl;
+        private const string SharedRuntimeMigrationMarker = "Migrated to shared central runtime (v2).";
 
         public bool UseHttpTransport = true;
         public string HttpTransportScope = "local";
@@ -114,80 +154,125 @@ namespace MCPForUnity.Editor.Helpers
         public bool CentralServerEnabled = true;
         public bool CentralServerAutoStart = true;
         public bool CentralServerHideWindow = true;
-        public string ServerSourceMode = "project-local";
+        public string ServerSourceMode = "shared-local";
         public string CustomServerSource = "";
         public bool AutoConnect = true;
-        public bool AutoReconnect = false;
+        public bool AutoReconnect = true;
         public string Language = "zh-CN";
         public string MigrationStatus = "";
 
+        private static readonly object SettingsLock = new();
         private static McpProjectSettings cached;
+        private static string s_cachedProjectRootPath;
+        private static string s_cachedAssetsPath;
 
-        private static string AbsoluteSettingsPath =>
-            Path.Combine(ProjectRootPath, SettingsPath.Replace('/', Path.DirectorySeparatorChar));
+        static McpProjectSettings()
+        {
+            WarmupMainThreadCache();
+        }
 
-        private static string ProjectRootPath
+        internal static void WarmupMainThreadCache()
+        {
+            try
+            {
+                string dataPath = Application.dataPath;
+                if (!string.IsNullOrEmpty(dataPath))
+                {
+                    s_cachedAssetsPath = dataPath;
+                    s_cachedProjectRootPath = Path.GetFullPath(Path.Combine(dataPath, ".."));
+                }
+            }
+            catch { }
+        }
+
+        internal static string CachedAssetsPath
         {
             get
             {
-                try
+                if (!string.IsNullOrEmpty(s_cachedAssetsPath))
                 {
-                    return Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
+                    return s_cachedAssetsPath;
                 }
-                catch
-                {
-                    return Directory.GetCurrentDirectory();
-                }
+                WarmupMainThreadCache();
+                return !string.IsNullOrEmpty(s_cachedAssetsPath)
+                    ? s_cachedAssetsPath
+                    : Path.Combine(Directory.GetCurrentDirectory(), "Assets");
             }
         }
 
+        internal static string CachedProjectRootPath
+        {
+            get
+            {
+                if (!string.IsNullOrEmpty(s_cachedProjectRootPath))
+                {
+                    return s_cachedProjectRootPath;
+                }
+                WarmupMainThreadCache();
+                return !string.IsNullOrEmpty(s_cachedProjectRootPath)
+                    ? s_cachedProjectRootPath
+                    : Directory.GetCurrentDirectory();
+            }
+        }
+
+        private static string AbsoluteSettingsPath =>
+            Path.Combine(CachedProjectRootPath, SettingsPath.Replace('/', Path.DirectorySeparatorChar));
+
+        private static string ProjectRootPath => CachedProjectRootPath;
+
         public static McpProjectSettings Load()
         {
-            if (cached != null)
+            lock (SettingsLock)
             {
-                return cached;
-            }
-
-            try
-            {
-                string path = AbsoluteSettingsPath;
-                if (File.Exists(path))
+                if (cached != null)
                 {
-                    string json = File.ReadAllText(path);
-                    cached = JsonConvert.DeserializeObject<McpProjectSettings>(json) ?? new McpProjectSettings();
-                    string previousMigrationStatus = cached.MigrationStatus;
-                    cached.Normalize();
-                    if (!string.Equals(previousMigrationStatus, cached.MigrationStatus, StringComparison.Ordinal))
-                    {
-                        cached.Save();
-                    }
                     return cached;
                 }
-            }
-            catch (Exception ex)
-            {
-                McpLog.Warn($"Failed to read project MCP settings: {ex.Message}");
-            }
 
-            cached = CreateMigratedDefaults();
-            cached.Save();
-            return cached;
+                try
+                {
+                    string path = AbsoluteSettingsPath;
+                    if (File.Exists(path))
+                    {
+                        string json = File.ReadAllText(path);
+                        cached = JsonConvert.DeserializeObject<McpProjectSettings>(json) ?? new McpProjectSettings();
+                        string previousMigrationStatus = cached.MigrationStatus;
+                        cached.Normalize();
+                        if (!string.Equals(previousMigrationStatus, cached.MigrationStatus, StringComparison.Ordinal))
+                        {
+                            cached.Save();
+                        }
+                        return cached;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    McpLog.Warn($"Failed to read project MCP settings: {ex.Message}");
+                }
+
+                cached = CreateMigratedDefaults();
+                cached.Save();
+                return cached;
+            }
         }
 
         public void Save()
         {
-            Normalize();
-            cached = this;
-            try
+            lock (SettingsLock)
             {
-                string path = AbsoluteSettingsPath;
-                Directory.CreateDirectory(Path.GetDirectoryName(path));
-                string json = JsonConvert.SerializeObject(this, Formatting.Indented);
-                File.WriteAllText(path, json);
-            }
-            catch (Exception ex)
-            {
-                McpLog.Warn($"Failed to write project MCP settings: {ex.Message}");
+                Normalize();
+                cached = this;
+                try
+                {
+                    string path = AbsoluteSettingsPath;
+                    Directory.CreateDirectory(Path.GetDirectoryName(path));
+                    string json = JsonConvert.SerializeObject(this, Formatting.Indented);
+                    File.WriteAllText(path, json);
+                }
+                catch (Exception ex)
+                {
+                    McpLog.Warn($"Failed to write project MCP settings: {ex.Message}");
+                }
             }
         }
 
@@ -248,7 +333,7 @@ namespace MCPForUnity.Editor.Helpers
 
             if (value)
             {
-                try { EditorPrefs.DeleteKey(EditorPrefKeys.ManualReconnectRequired); } catch { }
+                McpProjectRuntimeState.SetManualReconnectRequired(false);
             }
         }
 
@@ -269,7 +354,29 @@ namespace MCPForUnity.Editor.Helpers
                 return GetProjectLocalServerPath();
             }
 
-            return fallbackFactory?.Invoke();
+            if (mode == "shared-local" || string.IsNullOrEmpty(mode))
+            {
+                return ServerDeploymentService.GetSharedServerPath();
+            }
+
+            return fallbackFactory?.Invoke() ?? ServerDeploymentService.GetSharedServerPath();
+        }
+
+        public static void SetCustomServerSource(string customSource)
+        {
+            var settings = Load();
+            string trimmed = customSource?.Trim() ?? string.Empty;
+            if (string.IsNullOrEmpty(trimmed))
+            {
+                settings.ServerSourceMode = "shared-local";
+                settings.CustomServerSource = string.Empty;
+            }
+            else
+            {
+                settings.ServerSourceMode = "custom";
+                settings.CustomServerSource = trimmed;
+            }
+            settings.Save();
         }
 
         public static string GetProjectLocalServerPath()
@@ -282,30 +389,29 @@ namespace MCPForUnity.Editor.Helpers
             var settings = new McpProjectSettings();
             try
             {
-                settings.UseHttpTransport = EditorPrefs.GetBool(EditorPrefKeys.UseHttpTransport, true);
-                settings.HttpTransportScope = NormalizeScope(EditorPrefs.GetString(EditorPrefKeys.HttpTransportScope, "local"));
-                settings.HttpBaseUrl = NormalizeBaseUrl(EditorPrefs.GetString(EditorPrefKeys.HttpBaseUrl, DefaultBaseUrl));
+                settings.UseHttpTransport = true;
+                settings.HttpTransportScope = "local";
+                settings.HttpBaseUrl = DefaultBaseUrl;
+                settings.AutoConnect = true;
+                settings.AutoReconnect = true;
 
-                string overrideSource = EditorPrefs.GetString(EditorPrefKeys.GitUrlOverride, "");
+                string overrideSource = string.Empty;
+                try { overrideSource = EditorPrefs.GetString(EditorPrefKeys.GitUrlOverride, ""); } catch { }
                 if (!string.IsNullOrWhiteSpace(overrideSource))
                 {
                     settings.ServerSourceMode = "custom";
                     settings.CustomServerSource = overrideSource.Trim();
                 }
-                else if (!string.IsNullOrEmpty(GetProjectLocalServerPath()))
-                {
-                    settings.ServerSourceMode = "project-local";
-                }
                 else
                 {
-                    settings.ServerSourceMode = "project-local";
+                    settings.ServerSourceMode = "shared-local";
                 }
 
-                settings.MigrationStatus = "Created with private project-local defaults.";
+                settings.MigrationStatus = SharedRuntimeMigrationMarker;
             }
             catch (Exception ex)
             {
-                settings.MigrationStatus = $"Created with defaults after migration read failed: {ex.Message}";
+                settings.MigrationStatus = $"Created with shared defaults after migration read failed: {ex.Message}";
             }
 
             settings.Normalize();
@@ -316,27 +422,33 @@ namespace MCPForUnity.Editor.Helpers
         {
             HttpTransportScope = NormalizeScope(HttpTransportScope);
             HttpBaseUrl = NormalizeBaseUrl(HttpBaseUrl);
-            ServerSourceMode = string.IsNullOrWhiteSpace(ServerSourceMode) ? "project-local" : ServerSourceMode.Trim();
+            ServerSourceMode = string.IsNullOrWhiteSpace(ServerSourceMode) ? "shared-local" : ServerSourceMode.Trim();
             if (string.Equals(ServerSourceMode, "pypi-pinned", StringComparison.OrdinalIgnoreCase))
             {
-                ServerSourceMode = "project-local";
+                ServerSourceMode = "shared-local";
             }
             CustomServerSource = CustomServerSource?.Trim() ?? "";
             Language = string.IsNullOrWhiteSpace(Language) ? "zh-CN" : Language.Trim();
-            ApplyPrivateDefaultMigration();
+            ApplySharedRuntimeMigration();
         }
 
-        private void ApplyPrivateDefaultMigration()
+        private void ApplySharedRuntimeMigration()
         {
-            bool legacyGeneratedSettings =
+            bool alreadyMigrated = string.Equals(MigrationStatus, SharedRuntimeMigrationMarker, StringComparison.Ordinal);
+            if (alreadyMigrated)
+            {
+                return;
+            }
+
+            bool isLegacyManagedSettings =
                 string.IsNullOrWhiteSpace(MigrationStatus) ||
-                string.Equals(MigrationStatus, "Created from EditorPrefs/defaults.", StringComparison.Ordinal);
+                string.Equals(MigrationStatus, "Created from EditorPrefs/defaults.", StringComparison.Ordinal) ||
+                string.Equals(MigrationStatus, "Created with private project-local defaults.", StringComparison.Ordinal) ||
+                string.Equals(MigrationStatus, "Upgraded to private project-local defaults.", StringComparison.Ordinal) ||
+                string.Equals(MigrationStatus, "Created by Codex central-server migration.", StringComparison.Ordinal) ||
+                MigrationStatus.StartsWith("Created with defaults", StringComparison.Ordinal);
 
-            bool projectLocalPrivateServer =
-                string.Equals(ServerSourceMode, "project-local", StringComparison.OrdinalIgnoreCase) &&
-                !string.IsNullOrEmpty(GetProjectLocalServerPath());
-
-            if (!legacyGeneratedSettings || !projectLocalPrivateServer)
+            if (!isLegacyManagedSettings)
             {
                 return;
             }
@@ -345,12 +457,22 @@ namespace MCPForUnity.Editor.Helpers
             CentralServerAutoStart = true;
             CentralServerHideWindow = true;
             AutoConnect = true;
-            AutoReconnect = false;
-            if (string.IsNullOrWhiteSpace(ServerSourceMode))
+            AutoReconnect = true;
+
+            if (string.Equals(ServerSourceMode, "project-local", StringComparison.OrdinalIgnoreCase))
             {
-                ServerSourceMode = "project-local";
+                ServerSourceMode = "shared-local";
             }
-            MigrationStatus = "Upgraded to private project-local defaults.";
+
+            // Migrate legacy default http://localhost:8080 (which collides with upstream CoplayDev
+            // and Windows IPv4/IPv6 dual-stack localhost) to dedicated 127.0.0.1:18080.
+            if (string.Equals(HttpBaseUrl, "http://localhost:8080", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(HttpBaseUrl, "http://127.0.0.1:8080", StringComparison.OrdinalIgnoreCase))
+            {
+                HttpBaseUrl = DefaultBaseUrl;
+            }
+
+            MigrationStatus = SharedRuntimeMigrationMarker;
         }
 
         private static string NormalizeScope(string value)
@@ -378,6 +500,128 @@ namespace MCPForUnity.Editor.Helpers
             }
 
             return trimmed;
+        }
+    }
+
+    /// <summary>
+    /// Thread-safe, project-scoped runtime state persisted under Library/MCPForUnity/RunState.
+    /// Replaces machine-global EditorPrefs keys (ResumeHttpAfterReload, ManualReconnectRequired,
+    /// Superseded) so background WebSocket threads never call main-thread-only EditorPrefs APIs
+    /// and multiple open Unity projects never overwrite each other's reload flags.
+    /// </summary>
+    internal static class McpProjectRuntimeState
+    {
+        private sealed class StateData
+        {
+            public bool ResumeHttpAfterReload;
+            public bool ManualReconnectRequired;
+            public bool Superseded;
+        }
+
+        private static readonly object FileLock = new();
+
+        private static string StateFilePath =>
+            Path.Combine(McpProjectSettings.CachedProjectRootPath, "Library", "MCPForUnity", "RunState", "client_state.json");
+
+        private static StateData ReadUnsafe()
+        {
+            try
+            {
+                string path = StateFilePath;
+                if (File.Exists(path))
+                {
+                    string json = File.ReadAllText(path);
+                    return JsonConvert.DeserializeObject<StateData>(json) ?? new StateData();
+                }
+            }
+            catch { }
+            return new StateData();
+        }
+
+        private static void WriteUnsafe(StateData data)
+        {
+            try
+            {
+                string path = StateFilePath;
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                string tmp = path + ".tmp";
+                File.WriteAllText(tmp, JsonConvert.SerializeObject(data, Formatting.Indented));
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+                File.Move(tmp, path);
+            }
+            catch { }
+        }
+
+        internal static bool GetResumeHttpAfterReload()
+        {
+            lock (FileLock)
+            {
+                return ReadUnsafe().ResumeHttpAfterReload;
+            }
+        }
+
+        internal static void SetResumeHttpAfterReload(bool value)
+        {
+            lock (FileLock)
+            {
+                var data = ReadUnsafe();
+                data.ResumeHttpAfterReload = value;
+                WriteUnsafe(data);
+            }
+        }
+
+        internal static bool ConsumeResumeHttpAfterReload()
+        {
+            lock (FileLock)
+            {
+                var data = ReadUnsafe();
+                bool current = data.ResumeHttpAfterReload;
+                if (current)
+                {
+                    data.ResumeHttpAfterReload = false;
+                    WriteUnsafe(data);
+                }
+                return current;
+            }
+        }
+
+        internal static bool GetManualReconnectRequired()
+        {
+            lock (FileLock)
+            {
+                return ReadUnsafe().ManualReconnectRequired;
+            }
+        }
+
+        internal static void SetManualReconnectRequired(bool value)
+        {
+            lock (FileLock)
+            {
+                var data = ReadUnsafe();
+                data.ManualReconnectRequired = value;
+                WriteUnsafe(data);
+            }
+        }
+
+        internal static bool GetSuperseded()
+        {
+            lock (FileLock)
+            {
+                return ReadUnsafe().Superseded;
+            }
+        }
+
+        internal static void SetSuperseded(bool value)
+        {
+            lock (FileLock)
+            {
+                var data = ReadUnsafe();
+                data.Superseded = value;
+                WriteUnsafe(data);
+            }
         }
     }
 }

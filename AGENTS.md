@@ -25,8 +25,8 @@
 ## 操作 Unity 的固定流程
 
 1. **会话开始先调一次 `health`**（只读）：确认已连接实例、项目路径、包版本与服务端版本是否一致、编译/Play 状态、命令队列、当前写锁持有者，以及每个实例最近 20 条断线/重连事件。别用 "hello"、"MCP 通吗" 之类的探活。
-2. 多实例并存时先用 `mcpforunity://instances` 列出 `Name@hash`，再 `set_active_instance`，或在单次调用里显式传 `unity_instance`。服务端不会替你猜。
-3. 要修改同一个项目（场景、资产、Play 状态、组件、Tag/Layer）之前，先 `claim_instance(action="claim", owner="任务名", ttl_seconds=300)`；完成后 `release`。锁的 owner 是服务端识别的真实会话身份，`owner` 参数只是显示标签；其他会话的写调用会收到 `unity_instance_busy` 和持有者标签，只读工具不受影响。活跃调用期间自动续租，TTL 只约束空闲租约。
+2. 多实例并存时服务端会优先按客户端工作区自动匹配对应 Unity 实例；无法自动匹配时，用 `mcpforunity://instances` 列出 `Name@hash`，再 `set_active_instance`，或在单次调用里显式传 `unity_instance`。
+3. 单次写工具调用仅持有调用级短锁（调用结束即释放，避免客户端断线重连后被旧会话自锁）。需要跨多步连续修改同一个项目（场景、资产、Play 状态、组件、Tag/Layer）之前，先 `claim_instance(action="claim", owner="任务名", ttl_seconds=300)`；完成后 `release`。锁的 owner 是服务端识别的真实会话身份，`owner` 参数只是显示标签；其他会话的写调用会收到 `unity_instance_busy` 和持有者标签，只读工具不受影响。活跃调用期间自动续租，TTL 只约束空闲租约。
 4. 只读状态优先用资源而非工具：`mcpforunity://editor/state`（含 `compilation.is_compiling`、`compilation.is_domain_reload_pending`、`play_mode.is_playing`）、`mcpforunity://project/info`、`mcpforunity://scene/gameobject/{id}/components`、`mcpforunity://tests`。
 5. 改完脚本用 `refresh_unity(compile="request", wait_for_ready=true)`，再用 `read_console(types=["error"])` 确认没有新增编译错误，之后才使用新类型或调用新组件。
 
@@ -42,7 +42,8 @@
 
 - 所有截图输出到 `<项目>/Library/MCPScreenshots/`，返回绝对路径 `fullPath`，不写入 `Assets/`、不触发导入、不生成 `.meta`。`capture_view` 支持 `angles`（`front/side/back/top/45/closeup`）、`frames`+`interval` 连拍、`grid` 拼图、`include_overlay`（默认 true，临时改 Canvas 后在 `finally` 精确恢复）以及 `preset` 复用机位。机位预设资产在 `Assets/Settings/UnityMCP/CameraShotPresets.asset`。
 - 声称截图/采样成功之前，必须实际读取返回路径的文件确认存在且内容符合预期，只看 `success: true` 不算验证。
-- 服务端日志：Windows `%LOCALAPPDATA%/UnityMCP/Logs`，macOS `~/Library/Application Support/UnityMCP/Logs`，Linux `$XDG_STATE_HOME/UnityMCP/Logs`（未设置时 `~/.local/state/UnityMCP/Logs`），可用 `UNITY_MCP_LOG_DIR` 覆盖。`unity_mcp_server.log` 为运行日志（有界滚动），`unity_connection_events.jsonl` 为连接事件（断开/重连原因与恢复耗时），由 `health` 汇总，不上传。
+- 中心 Server 默认监听 `http://127.0.0.1:18080/mcp`（同时绑定 `[::1]:18080`），全机共享运行时位于 Windows `%LOCALAPPDATA%/SoraUnityMCP/Server`（macOS `~/Library/Application Support/SoraUnityMCP/Server`）。
+- 服务端日志：Windows `%LOCALAPPDATA%/SoraUnityMCP/Logs`，macOS `~/Library/Application Support/SoraUnityMCP/Logs`，Linux `$XDG_STATE_HOME/SoraUnityMCP/Logs`（未设置时 `~/.local/state/SoraUnityMCP/Logs`），可用 `UNITY_MCP_LOG_DIR` 覆盖。`unity_mcp_server.log` 为运行日志（有界滚动），`unity_connection_events.jsonl` 为连接事件（断开/重连原因与恢复耗时），由 `health` 汇总，不上传。
 - 读运行期探针日志用 `read_console(filter_text="[Probe]", since_timestamp=<进入 Play 的时间>)`，配合 `types` 与分页，不要一次拉取整个 Console。`since_timestamp` 由编辑器内的时间戳镜像支撑（Unity 的 LogEntry 没有时间戳），只覆盖本次域重载之后的日志，看响应的 `coverage_start_utc` / `possibly_incomplete` 判断可信范围。`read_console` 与 `manage_asset(action="search")` 的 `regex` 上限 200 字符、单次匹配 1 秒超时，非法表达式直接报错；`regex` 与 `filter_text` 同时使用时都要命中。Console 窗口的 Info 开关关闭时，`read_console` 会用镜像补齐普通日志并在消息里注明。
 
 ## 验证与交付

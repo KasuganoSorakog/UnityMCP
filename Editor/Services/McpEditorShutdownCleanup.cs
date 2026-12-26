@@ -29,7 +29,7 @@ namespace MCPForUnity.Editor.Services
             {
                 var transport = MCPServiceLocator.TransportManager;
 
-                Task stopHttp = transport.StopAsync(TransportMode.Http);
+                Task stopHttp = transport.StopAsync(TransportMode.Http, "editor_shutdown");
                 Task stopStdio = transport.StopAsync(TransportMode.Stdio);
 
                 try { Task.WaitAll(new[] { stopHttp, stopStdio }, 750); } catch { }

@@ -1,80 +1,58 @@
+using System.Threading.Tasks;
+
 namespace MCPForUnity.Editor.Services
 {
     /// <summary>
-    /// Interface for server management operations
+    /// Classification of the local HTTP endpoint probed via GET /health (+ legacy diagnostics fallback).
+    /// </summary>
+    public enum ServerProbeStatus
+    {
+        /// <summary>Nothing is accepting HTTP connections on the configured port.</summary>
+        NotRunning,
+        /// <summary>A Sora Unity MCP server is running and matches this package version.</summary>
+        Compatible,
+        /// <summary>A Sora Unity MCP server is running with a strictly newer version (reuse, never downgrade).</summary>
+        ServerNewer,
+        /// <summary>A Sora Unity MCP server is running with an older version (eligible for seamless auto-upgrade).</summary>
+        ServerOlder,
+        /// <summary>A non-Sora server (e.g., upstream CoplayDev unity-mcp or another local web service) occupies this port.</summary>
+        ForeignServer,
+        /// <summary>Probe timed out or server is still initializing.</summary>
+        Unknown
+    }
+
+    public sealed class ServerProbeResult
+    {
+        public ServerProbeStatus Status { get; set; } = ServerProbeStatus.NotRunning;
+        public string ServerFlavor { get; set; }
+        public string ServerVersion { get; set; }
+        public int? ServerPid { get; set; }
+        public int ProtocolVersion { get; set; }
+        public string Details { get; set; }
+
+        public bool IsSoraServerRunning =>
+            Status == ServerProbeStatus.Compatible
+            || Status == ServerProbeStatus.ServerNewer
+            || Status == ServerProbeStatus.ServerOlder;
+    }
+
+    /// <summary>
+    /// Interface for server management operations.
     /// </summary>
     public interface IServerManagementService
     {
-        /// <summary>
-        /// Clear the local uvx cache for the MCP server package
-        /// </summary>
-        /// <returns>True if successful, false otherwise</returns>
         bool ClearUvxCache();
-
-        /// <summary>
-        /// Start the local HTTP server in a new terminal window.
-        /// Stops any existing server on the port and clears the uvx cache first.
-        /// </summary>
-        /// <returns>True if server was started successfully, false otherwise</returns>
         bool StartLocalHttpServer();
-
-        /// <summary>
-        /// Start the local HTTP server without modal dialogs. Used during project auto-connect.
-        /// </summary>
         bool StartLocalHttpServerQuiet();
-
-        /// <summary>
-        /// Stop the local HTTP server by finding the process listening on the configured port
-        /// </summary>
         bool StopLocalHttpServer();
-
-        /// <summary>
-        /// Stop the Unity-managed local HTTP server if a handshake/pidfile exists,
-        /// even if the current transport selection has changed.
-        /// </summary>
         bool StopManagedLocalHttpServer();
-
-        /// <summary>
-        /// Best-effort detection: returns true if a local MCP HTTP server appears to be running
-        /// on the configured local URL/port (used to drive UI state even if the session is not active).
-        /// </summary>
         bool IsLocalHttpServerRunning();
-
-        /// <summary>
-        /// Probe the running local MCP HTTP server's version (via the unauthenticated
-        /// GET /plugin/diagnostics endpoint) and compare it with this package's version.
-        /// Only a clearly-read, clearly-different version yields Mismatch; any probe
-        /// failure (timeout, non-2xx, unparsable, server still starting) yields Unknown,
-        /// which callers must never treat as a reason to restart the shared server.
-        /// </summary>
         ServerVersionCheck CheckRunningServerVersion();
-
-        /// <summary>
-        /// Ownership check: returns true only when the server listening on the configured
-        /// local port was launched by this project (pidfile/token handshake, or the
-        /// stored-PID fallback). Used to never stop a central server started by
-        /// another project (the central server is shared across projects).
-        /// </summary>
+        ServerProbeResult ProbeServerHealth();
+        Task<ServerProbeResult> ProbeServerHealthAsync();
         bool IsRunningServerOwnedByThisProject();
-
-        /// <summary>
-        /// Attempts to get the command that will be executed when starting the local HTTP server
-        /// </summary>
-        /// <param name="command">The command that will be executed when available</param>
-        /// <param name="error">Reason why a command could not be produced</param>
-        /// <returns>True if a command is available, false otherwise</returns>
         bool TryGetLocalHttpServerCommand(out string command, out string error);
-
-        /// <summary>
-        /// Check if the configured HTTP URL is a local address
-        /// </summary>
-        /// <returns>True if URL is local (localhost, 127.0.0.1, etc.)</returns>
         bool IsLocalUrl();
-
-        /// <summary>
-        /// Check if the local HTTP server can be started
-        /// </summary>
-        /// <returns>True if HTTP transport is enabled and URL is local</returns>
         bool CanStartLocalServer();
     }
 }

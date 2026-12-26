@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Net.WebSockets;
@@ -12,8 +13,6 @@ using MCPForUnity.Editor.Services;
 using MCPForUnity.Editor.Services.Transport;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
-using UnityEditor;
-using UnityEditor.SceneManagement;
 using UnityEngine;
 
 namespace MCPForUnity.Editor.Services.Transport.Transports
@@ -40,6 +39,7 @@ namespace MCPForUnity.Editor.Services.Transport.Transports
         private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(15);
         // CloseAsync 对端已死时可能无限挂起：关闭握手加有界等待，超时直接放弃进 finally Dispose
         private static readonly TimeSpan CloseHandshakeTimeout = TimeSpan.FromSeconds(2);
+        private static readonly TimeSpan GoodbyeSendTimeout = TimeSpan.FromMilliseconds(300);
         // 单条 WebSocket 消息的接收上限（对齐 legacy TCP 的 64MB）
         private const long MaxMessageBytes = 64L * 1024 * 1024;
 
@@ -53,6 +53,9 @@ namespace MCPForUnity.Editor.Services.Transport.Transports
         private readonly SemaphoreSlim _sendLock = new(1, 1);
         // 串行化 EstablishConnectionAsync：手动连接与自动重连并发进入时会交错操作共享的 _socket/_connectionCts
         private readonly SemaphoreSlim _connectLock = new(1, 1);
+        private readonly ConcurrentDictionary<long, TaskCompletionSource<bool>> _pendingHeartbeats = new();
+        private long _heartbeatSeq;
+        private long _lastServerActivityTicks = DateTime.UtcNow.Ticks;
 
         private Uri _endpointUri;
         private string _sessionId;
@@ -91,17 +94,29 @@ namespace MCPForUnity.Editor.Services.Transport.Transports
             // 手动/自动连接入口：重置顶替标志，允许重新建立会话
             _superseded = false;
 
-            // Capture identity values on the main thread before any async context switching
+            // Capture identity values safely (all helpers are main-thread cached / thread-safe)
             _projectName = ProjectIdentityUtility.GetProjectName();
             _projectHash = ProjectIdentityUtility.GetProjectHash();
-            _projectPath = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
-            _unityVersion = Application.unityVersion;
+            _projectPath = McpProjectSettings.CachedProjectRootPath;
+            try { _unityVersion = Application.unityVersion; } catch { _unityVersion ??= "Unknown"; }
             _packageVersion = AssetPathUtility.GetPackageVersion();
 
             await StopAsync();
 
+            // Guard against connecting to a foreign server (e.g., upstream CoplayDev on the same port).
+            if (MCPServiceLocator.Server.IsLocalUrl())
+            {
+                var probe = await MCPServiceLocator.Server.ProbeServerHealthAsync().ConfigureAwait(false);
+                if (probe.Status == ServerProbeStatus.ForeignServer)
+                {
+                    _state = TransportState.Disconnected(TransportDisplayName, probe.Details);
+                    McpLog.Warn($"[WebSocket] 拒绝连接：{probe.Details}");
+                    return false;
+                }
+            }
+
             _lifecycleCts = new CancellationTokenSource();
-            _endpointUri = BuildWebSocketUri(HttpEndpointUtility.GetBaseUrl());
+            _endpointUri = BuildWebSocketUri(HttpEndpointUtility.GetLoopbackProbeBaseUrl());
             _sessionId = null;
 
             if (!await EstablishConnectionAsync(_lifecycleCts.Token))
@@ -115,12 +130,37 @@ namespace MCPForUnity.Editor.Services.Transport.Transports
             return true;
         }
 
-        public async Task StopAsync()
+        public Task StopAsync() => StopWithReasonAsync(null);
+
+        internal async Task StopWithReasonAsync(string disconnectReason)
         {
             if (_lifecycleCts == null)
             {
                 return;
             }
+
+            // Send best-effort goodbye intent BEFORE cancelling loops / closing socket so the
+            // server can distinguish domain_reload (brief grace wait) from editor_shutdown (fail fast).
+            if (!string.IsNullOrEmpty(disconnectReason)
+                && !string.IsNullOrEmpty(_sessionId)
+                && _socket != null
+                && _socket.State == WebSocketState.Open)
+            {
+                try
+                {
+                    using var goodbyeCts = new CancellationTokenSource(GoodbyeSendTimeout);
+                    var goodbyePayload = new JObject
+                    {
+                        ["type"] = "goodbye",
+                        ["session_id"] = _sessionId,
+                        ["reason"] = disconnectReason
+                    };
+                    await SendJsonAsync(goodbyePayload, goodbyeCts.Token).ConfigureAwait(false);
+                }
+                catch { }
+            }
+
+            FailAllPendingHeartbeats();
 
             try
             {
@@ -136,9 +176,11 @@ namespace MCPForUnity.Editor.Services.Transport.Transports
                 {
                     if (_socket.State == WebSocketState.Open || _socket.State == WebSocketState.CloseReceived)
                     {
-                        // 有界等待：对端已死时 CloseAsync 可能无限挂起，超时放弃握手直接进 finally Dispose
                         using var closeTimeoutCts = new CancellationTokenSource(CloseHandshakeTimeout);
-                        await _socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Shutdown", closeTimeoutCts.Token).ConfigureAwait(false);
+                        await _socket.CloseAsync(
+                            WebSocketCloseStatus.NormalClosure,
+                            disconnectReason ?? "Shutdown",
+                            closeTimeoutCts.Token).ConfigureAwait(false);
                     }
                 }
                 catch { }
@@ -158,27 +200,65 @@ namespace MCPForUnity.Editor.Services.Transport.Transports
 
         public async Task<bool> VerifyAsync()
         {
-            if (_socket == null || _socket.State != WebSocketState.Open)
+            if (!_isConnected || string.IsNullOrEmpty(_sessionId) || _socket == null || _socket.State != WebSocketState.Open)
             {
                 return false;
             }
 
-            if (_lifecycleCts == null)
+            if (_lifecycleCts == null || _lifecycleCts.IsCancellationRequested)
             {
                 return false;
             }
+
+            long seq = Interlocked.Increment(ref _heartbeatSeq);
+            var ackTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _pendingHeartbeats[seq] = ackTcs;
 
             try
             {
                 using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(_lifecycleCts.Token);
                 timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
-                await SendPongAsync(timeoutCts.Token).ConfigureAwait(false);
-                return true;
+                await SendPongAsync(timeoutCts.Token, seq, expectAck: true).ConfigureAwait(false);
+
+                Task delayTask = Task.Delay(TimeSpan.FromSeconds(5), timeoutCts.Token);
+                Task finished = await Task.WhenAny(ackTcs.Task, delayTask).ConfigureAwait(false);
+                if (finished != ackTcs.Task)
+                {
+                    McpLog.Warn("[WebSocket] Verify heartbeat timed out waiting for server pong_ack.");
+                    return false;
+                }
+
+                return await ackTcs.Task.ConfigureAwait(false);
             }
             catch (Exception ex)
             {
                 McpLog.Warn($"[WebSocket] Verify ping failed: {ex.Message}");
                 return false;
+            }
+            finally
+            {
+                _pendingHeartbeats.TryRemove(seq, out _);
+            }
+        }
+
+        private void TouchServerActivity()
+        {
+            Interlocked.Exchange(ref _lastServerActivityTicks, DateTime.UtcNow.Ticks);
+        }
+
+        private DateTime GetLastServerActivityUtc()
+        {
+            return new DateTime(Interlocked.Read(ref _lastServerActivityTicks), DateTimeKind.Utc);
+        }
+
+        private void FailAllPendingHeartbeats()
+        {
+            foreach (var kvp in _pendingHeartbeats)
+            {
+                if (_pendingHeartbeats.TryRemove(kvp.Key, out var tcs))
+                {
+                    tcs.TrySetResult(false);
+                }
             }
         }
 
@@ -231,6 +311,12 @@ namespace MCPForUnity.Editor.Services.Transport.Transports
                 _socket?.Dispose();
                 _socket = new ClientWebSocket();
                 _socket.Options.KeepAliveInterval = _socketKeepAliveInterval;
+                if (_endpointUri != null && (_endpointUri.IsLoopback || HttpEndpointUtility.IsLoopbackUrl(_endpointUri.ToString())))
+                {
+                    // Bypass system HTTP proxies (e.g., Clash/V2Ray) for local loopback connections
+                    // so [::1]/127.0.0.1/localhost never get misrouted to a proxy port.
+                    _socket.Options.Proxy = null;
+                }
                 _sessionId = null;
                 _registrationCompletion = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -528,6 +614,7 @@ namespace MCPForUnity.Editor.Services.Transport.Transports
             }
 
             string messageType = payload.Value<string>("type") ?? string.Empty;
+            TouchServerActivity();
 
             switch (messageType)
             {
@@ -535,7 +622,7 @@ namespace MCPForUnity.Editor.Services.Transport.Transports
                     ApplyWelcome(payload);
                     break;
                 case "registered":
-                    await HandleRegisteredAsync(payload, token).ConfigureAwait(false);
+                    HandleRegistered(payload, token);
                     break;
                 case "execute":
                     // 命令在 Unity 主线程执行可能耗时数十秒：fire-and-forget 后台执行并自行回发结果，
@@ -544,6 +631,12 @@ namespace MCPForUnity.Editor.Services.Transport.Transports
                     break;
                 case "ping":
                     await SendPongAsync(token).ConfigureAwait(false);
+                    break;
+                case "pong_ack":
+                    HandlePongAck(payload);
+                    break;
+                case "session_invalid":
+                    await HandleSessionInvalidAsync(payload).ConfigureAwait(false);
                     break;
                 case "session_superseded":
                     await HandleSessionSupersededAsync(payload).ConfigureAwait(false);
@@ -570,15 +663,10 @@ namespace MCPForUnity.Editor.Services.Transport.Transports
             _state = TransportState.Disconnected(TransportDisplayName, "已被同一工程的另一个 Unity 实例顶替（同项目多开？），已停止自动重连");
             McpLog.Warn($"[WebSocket] Session 已被同一工程的另一个 Unity 实例顶替（reason={reason}），已停止自动重连。");
 
-            // 项目级标记：阻止域重载后/启动时的自动连接，避免两个编辑器互相顶替死循环
-            try
-            {
-                if (!string.IsNullOrEmpty(_projectHash))
-                {
-                    EditorPrefs.SetBool(EditorPrefKeys.SupersededPrefix + _projectHash, true);
-                }
-            }
-            catch { }
+            // 项目级线程安全文件标记：阻止域重载后/启动时的自动连接，避免两个编辑器互相顶替死循环
+            // （注意：本方法运行在后台接收线程，禁止调用仅主线程可用的 EditorPrefs.SetBool）
+            McpProjectRuntimeState.SetSuperseded(true);
+            FailAllPendingHeartbeats();
 
             // 不在持锁状态下等待后台任务，避免死锁
             await StopConnectionLoopsAsync(awaitTasks: false).ConfigureAwait(false);
@@ -652,19 +740,70 @@ namespace MCPForUnity.Editor.Services.Transport.Transports
             }
         }
 
-        private async Task HandleRegisteredAsync(JObject payload, CancellationToken token)
+        private void HandleRegistered(JObject payload, CancellationToken token)
         {
             string newSessionId = payload.Value<string>("session_id");
             if (!string.IsNullOrEmpty(newSessionId))
             {
                 _sessionId = newSessionId;
+                TouchServerActivity();
                 ProjectIdentityUtility.SetSessionId(_sessionId);
                 _state = TransportState.Connected(TransportDisplayName, sessionId: _sessionId, details: _endpointUri.ToString());
                 McpLog.Info($"[WebSocket] Registered with session ID: {_sessionId}");
 
-                await SendRegisterToolsAsync(token).ConfigureAwait(false);
+                // Immediately unblock the registration handshake before querying enabled tools on the
+                // Unity main thread — otherwise a busy/unfocused Editor stalling >10s during scene load
+                // or asset import causes RegistrationTimeout to kill a healthy socket in a loop.
                 _registrationCompletion?.TrySetResult(_sessionId);
+                _ = Task.Run(() => SendRegisterToolsBestEffortAsync(token), CancellationToken.None);
             }
+        }
+
+        private async Task SendRegisterToolsBestEffortAsync(CancellationToken token)
+        {
+            try
+            {
+                await SendRegisterToolsAsync(token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                McpLog.Warn($"[WebSocket] Background tool registration failed (session stays connected): {ex.Message}");
+            }
+        }
+
+        private void HandlePongAck(JObject payload)
+        {
+            long? seq = payload?.Value<long?>("seq");
+            string serverSessionId = payload?.Value<string>("session_id");
+            bool alive = payload?.Value<bool?>("alive") ?? true;
+            bool valid = alive && (string.IsNullOrEmpty(serverSessionId) || string.Equals(serverSessionId, _sessionId, StringComparison.Ordinal));
+
+            if (seq.HasValue && _pendingHeartbeats.TryRemove(seq.Value, out var tcs))
+            {
+                tcs.TrySetResult(valid);
+            }
+
+            if (!valid)
+            {
+                McpLog.Warn($"[WebSocket] Heartbeat ACK mismatch (local={_sessionId}, server={serverSessionId}); triggering reconnect.");
+                _ = Task.Run(() => HandleSocketClosureAsync("Heartbeat session mismatch"), CancellationToken.None);
+            }
+        }
+
+        private async Task HandleSessionInvalidAsync(JObject payload)
+        {
+            long? seq = payload?.Value<long?>("seq");
+            if (seq.HasValue && _pendingHeartbeats.TryRemove(seq.Value, out var tcs))
+            {
+                tcs.TrySetResult(false);
+            }
+            FailAllPendingHeartbeats();
+            string reason = payload?.Value<string>("reason") ?? "session_invalid";
+            McpLog.Warn($"[WebSocket] 服务端报告当前 Session 失效（{reason}），正在自动重连重新注册。");
+            await HandleSocketClosureAsync($"Server reported {reason}").ConfigureAwait(false);
         }
 
         private async Task SendRegisterToolsAsync(CancellationToken token)
@@ -840,6 +979,7 @@ namespace MCPForUnity.Editor.Services.Transport.Transports
 
         private async Task KeepAliveLoopAsync(CancellationToken token)
         {
+            TouchServerActivity();
             while (!token.IsCancellationRequested)
             {
                 try
@@ -849,7 +989,19 @@ namespace MCPForUnity.Editor.Services.Transport.Transports
                     {
                         break;
                     }
-                    await SendPongAsync(token).ConfigureAwait(false);
+
+                    // Detect silent half-open connections where TCP SendAsync succeeds into the
+                    // local OS buffer even though the server died or evicted this session.
+                    TimeSpan maxSilence = TimeSpan.FromSeconds(Math.Max(40.0, _keepAliveInterval.TotalSeconds * 2.5));
+                    if (!string.IsNullOrEmpty(_sessionId) && (DateTime.UtcNow - GetLastServerActivityUtc()) > maxSilence)
+                    {
+                        McpLog.Warn($"[WebSocket] 超过 {maxSilence.TotalSeconds:0}s 未收到服务端心跳应答（疑似半开断连），主动断开重连。");
+                        await HandleSocketClosureAsync("Heartbeat ACK timeout").ConfigureAwait(false);
+                        break;
+                    }
+
+                    long seq = Interlocked.Increment(ref _heartbeatSeq);
+                    await SendPongAsync(token, seq, expectAck: true).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -866,13 +1018,8 @@ namespace MCPForUnity.Editor.Services.Transport.Transports
 
         private async Task SendRegisterAsync(CancellationToken token)
         {
-            string currentScene = string.Empty;
-            try
-            {
-                var scene = EditorSceneManager.GetActiveScene();
-                currentScene = string.IsNullOrEmpty(scene.path) ? scene.name : scene.path;
-            }
-            catch { }
+            // Use thread-safe cached scene summary instead of main-thread-only EditorSceneManager.GetActiveScene().
+            string currentScene = EditorStateCache.GetCachedActiveSceneIdentifier();
 
             var registerPayload = new JObject
             {
@@ -884,13 +1031,13 @@ namespace MCPForUnity.Editor.Services.Transport.Transports
                 ["unity_version"] = _unityVersion,
                 ["package_version"] = _packageVersion,
                 ["current_scene"] = currentScene,
-                ["capabilities_version"] = "1"
+                ["capabilities_version"] = "2"
             };
 
             await SendJsonAsync(registerPayload, token).ConfigureAwait(false);
         }
 
-        private Task SendPongAsync(CancellationToken token)
+        private Task SendPongAsync(CancellationToken token, long? seq = null, bool expectAck = false)
         {
             // 未注册到 session 前不发送 pong（服务端按 session_id 刷新活性）
             if (string.IsNullOrEmpty(_sessionId))
@@ -904,6 +1051,14 @@ namespace MCPForUnity.Editor.Services.Transport.Transports
                 ["session_id"] = _sessionId,
                 ["project_hash"] = _projectHash,
             };
+            if (seq.HasValue)
+            {
+                payload["seq"] = seq.Value;
+            }
+            if (expectAck)
+            {
+                payload["expect_ack"] = true;
+            }
             return SendJsonAsync(payload, token);
         }
 
@@ -991,9 +1146,7 @@ namespace MCPForUnity.Editor.Services.Transport.Transports
         {
             try
             {
-                // 首轮前的残留停清由 EstablishConnectionAsync 在 _connectLock 内完成
-                // （其首步即 StopConnectionLoopsAsync），此处不再做锁外重复清理，
-                // 避免误伤 StartAsync 并发新建的连接 CTS。
+                FailAllPendingHeartbeats();
                 int attempt = 0;
                 while (!token.IsCancellationRequested && !_superseded && McpProjectSettings.GetAutoReconnect())
                 {
@@ -1003,6 +1156,34 @@ namespace MCPForUnity.Editor.Services.Transport.Transports
                     try { await Task.Delay(delay, token).ConfigureAwait(false); }
                     catch (OperationCanceledException) { return; }
 
+                    // Self-heal & flavor safety check before opening WebSocket:
+                    // - Never fake-connect to a ForeignServer (e.g. upstream CoplayDev).
+                    // - If the shared central server died and auto-start is enabled, relaunch it.
+                    if (MCPServiceLocator.Server.IsLocalUrl())
+                    {
+                        var probe = await MCPServiceLocator.Server.ProbeServerHealthAsync().ConfigureAwait(false);
+                        if (probe.Status == ServerProbeStatus.ForeignServer)
+                        {
+                            _state = TransportState.Disconnected(TransportDisplayName, probe.Details);
+                            McpLog.Warn($"[WebSocket] 自动重连暂停：{probe.Details}");
+                            continue;
+                        }
+                        if (probe.Status == ServerProbeStatus.NotRunning)
+                        {
+                            var settings = McpProjectSettings.Load();
+                            if (settings.CentralServerEnabled && settings.CentralServerAutoStart)
+                            {
+                                McpLog.Info("[WebSocket] 检测到中心 MCP Server 未运行，自动尝试重新拉起...");
+                                bool started = await Task.Run(() => MCPServiceLocator.Server.StartLocalHttpServerQuiet()).ConfigureAwait(false);
+                                if (started)
+                                {
+                                    await CentralServerAutoConnect.WaitForServerReadyAsync().ConfigureAwait(false);
+                                }
+                            }
+                        }
+                    }
+
+                    _endpointUri = BuildWebSocketUri(HttpEndpointUtility.GetLoopbackProbeBaseUrl());
                     if (await EstablishConnectionAsync(token).ConfigureAwait(false))
                     {
                         _state = TransportState.Connected(TransportDisplayName, sessionId: _sessionId, details: _endpointUri.ToString());

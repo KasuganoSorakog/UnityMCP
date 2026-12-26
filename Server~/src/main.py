@@ -1,9 +1,14 @@
 import argparse
 import asyncio
-import logging
 from contextlib import asynccontextmanager
+import hmac
+import json
+import logging
 import os
+import socket
+import sys
 import time
+from datetime import datetime, timezone
 from typing import AsyncIterator, Any
 from urllib.parse import urlparse
 
@@ -100,8 +105,8 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[dict[str, Any]]:
     enable_http_server = os.environ.get(
         "UNITY_MCP_ENABLE_HTTP_SERVER", "").lower() in ("1", "true", "yes", "on")
     if enable_http_server:
-        http_host = os.environ.get("UNITY_MCP_HTTP_HOST", "localhost")
-        http_port = int(os.environ.get("UNITY_MCP_HTTP_PORT", "8080"))
+        http_host = os.environ.get("UNITY_MCP_HTTP_HOST", "127.0.0.1")
+        http_port = int(os.environ.get("UNITY_MCP_HTTP_PORT", "18080"))
         logger.info(
             f"HTTP tool registry will be available on http://{http_host}:{http_port}")
 
@@ -171,11 +176,12 @@ I have a dynamic tool system. Always check the mcpforunity://custom-tools resour
 
 Targeting Unity instances:
 - Use the resource mcpforunity://instances to list active Unity sessions (Name@hash).
-- When multiple instances are connected, call set_active_instance with the exact Name@hash before using tools/resources. The server will error if multiple are connected and no active instance is set.
+- When multiple instances are connected, the server automatically matches your client's workspace root when available; otherwise call set_active_instance with the exact Name@hash, or pass unity_instance="Name@hash" explicitly on any tool call.
+- If a Unity Editor is reloading its domain, calls briefly wait for reconnection automatically. If an Editor was closed (`unity_editor_closed`), do not blindly retry — switch to another online instance or ask the user to reopen that project.
 
 Health, leases and long operations:
 - Call `health` once at the start of a session instead of probing with "hello": it reports project paths, package/server version skew, compilation and Play state, command queues, write leases and recent disconnect reasons per instance.
-- Before mutating a project (scene, assets, components, tags/layers, Play state), call `claim_instance(action="claim", owner="task name")`; the lease owner is the server-side session identity and `owner` is only a display label. Release it when done. Blocked writes return `unity_instance_busy` with the holder; read-only tools always work.
+- Single write tool calls automatically acquire a call-scoped lock (released immediately when the call completes so reconnecting HTTP/hub clients never self-lock). Before performing a multi-step mutation workflow on a shared project, call `claim_instance(action="claim", owner="task name")` and release it when done. Blocked writes return `unity_instance_busy` with the holder; read-only tools always work.
 - `manage_editor(action="play"|"stop", wait_for_completion=true)` waits for the state change to land. If the request is cut off by a client timeout or a domain reload, query it with `manage_editor(action="operation_status", operation_id=...)` — never re-send play/stop.
 - `sample_runtime` only samples an existing Play session and never enters Play itself. If Play exits or Unity reloads, it returns `partial=true`; fetch the saved frames later with `action="result"` and the returned `sample_id`.
 - Screenshots (`capture_view`, `manage_scene(action="screenshot")`) are written to `<project>/Library/MCPScreenshots/` and returned as absolute paths. They are not imported into `Assets/`. Read the returned file before claiming a capture succeeded.
@@ -225,6 +231,19 @@ Payload sizing & paging (important):
 """
 )
 
+SERVER_FLAVOR = "sora-unity-mcp"
+PROTOCOL_VERSION = 2
+DEFAULT_HTTP_HOST = "127.0.0.1"
+DEFAULT_HTTP_PORT = 18080
+DEFAULT_HTTP_URL = f"http://{DEFAULT_HTTP_HOST}:{DEFAULT_HTTP_PORT}"
+
+_active_uvicorn_server: Any = None
+_server_runtime_info: dict[str, Any] = {
+    "host": DEFAULT_HTTP_HOST,
+    "port": DEFAULT_HTTP_PORT,
+    "server_dir": None,
+}
+
 custom_tool_service = CustomToolService(mcp)
 
 
@@ -232,9 +251,41 @@ custom_tool_service = CustomToolService(mcp)
 async def health_http(_: Request) -> JSONResponse:
     return JSONResponse({
         "status": "healthy",
+        "server_flavor": SERVER_FLAVOR,
+        "version": get_package_version(),
+        "protocol_version": PROTOCOL_VERSION,
+        "pid": os.getpid(),
+        "host": _server_runtime_info.get("host"),
+        "port": _server_runtime_info.get("port"),
         "timestamp": time.time(),
-        "message": "MCP for Unity server is running"
+        "message": "Sora MCP for Unity server is running",
     })
+
+
+@mcp.custom_route("/admin/shutdown", methods=["POST"])
+async def admin_shutdown_route(request: Request) -> JSONResponse:
+    client_host = (request.client.host if request.client else "").strip().lower()
+    if client_host not in {"127.0.0.1", "::1", "localhost"}:
+        return JSONResponse(
+            {"success": False, "error": "Shutdown is restricted to loopback clients."},
+            status_code=403,
+        )
+    expected_token = os.environ.get("UNITY_MCP_INSTANCE_TOKEN", "").strip()
+    provided_token = (request.headers.get("X-Unity-MCP-Token") or "").strip()
+    if not expected_token or not provided_token or not hmac.compare_digest(provided_token, expected_token):
+        return JSONResponse(
+            {"success": False, "error": "Invalid or missing shutdown token."},
+            status_code=403,
+        )
+    server = _active_uvicorn_server
+    if server is None:
+        return JSONResponse(
+            {"success": False, "error": "HTTP server controller is unavailable."},
+            status_code=503,
+        )
+    logger.info("Received authenticated loopback shutdown request; stopping server gracefully")
+    server.should_exit = True
+    return JSONResponse({"success": True, "status": "shutting_down", "pid": os.getpid()})
 
 
 @mcp.custom_route("/plugin/sessions", methods=["GET"])
@@ -246,6 +297,9 @@ async def plugin_sessions_route(_: Request) -> JSONResponse:
 @mcp.custom_route("/plugin/diagnostics", methods=["GET"])
 async def plugin_diagnostics_route(_: Request) -> JSONResponse:
     data = await PluginHub.get_diagnostics(server_version=get_package_version())
+    data["server_flavor"] = SERVER_FLAVOR
+    data["protocol_version"] = PROTOCOL_VERSION
+    data["pid"] = os.getpid()
     data["timestamp"] = time.time()
     return JSONResponse(data)
 
@@ -290,6 +344,147 @@ def _warn_if_remote_host(host: str | None) -> None:
     )
 
 
+def _create_loopback_sockets(host: str, port: int) -> list[socket.socket] | None:
+    """Bind both IPv4 127.0.0.1 and (best-effort) IPv6 ::1 for loopback hosts.
+
+    Prevents Windows IPv4/IPv6 localhost split-brain where Unity connects to ::1
+    while an AI client connects to 127.0.0.1 (or hits another process bound to
+    the opposite stack). Returns None for non-loopback hosts so uvicorn binds
+    normally.
+    """
+    normalized = (host or "").strip().lower()
+    if normalized not in _LOOPBACK_HOSTS:
+        return None
+
+    sockets: list[socket.socket] = []
+    # 1) IPv4 127.0.0.1 is mandatory for loopback mode.
+    sock_v4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if os.name != "nt":
+            sock_v4.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        elif hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            sock_v4.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        sock_v4.bind(("127.0.0.1", port))
+        sock_v4.listen(2048)
+        sock_v4.setblocking(False)
+        sockets.append(sock_v4)
+    except Exception:
+        sock_v4.close()
+        raise
+
+    # 2) Best-effort IPv6 ::1 so clients resolving localhost -> ::1 connect with 0ms delay.
+    if socket.has_ipv6:
+        sock_v6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        try:
+            sock_v6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            if os.name != "nt":
+                sock_v6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            elif hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock_v6.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            sock_v6.bind(("::1", port))
+            sock_v6.listen(2048)
+            sock_v6.setblocking(False)
+            sockets.append(sock_v6)
+        except OSError as exc:
+            sock_v6.close()
+            logger.debug("Optional IPv6 loopback [::1]:%s bind skipped: %s", port, exc)
+        except Exception:
+            sock_v6.close()
+
+    return sockets
+
+
+def _install_windows_proactor_exception_filter(loop: asyncio.AbstractEventLoop) -> None:
+    """Suppress noisy benign WinError 10054 tracebacks when HTTP clients drop abruptly."""
+    if sys.platform != "win32":
+        return
+    default_handler = loop.get_exception_handler()
+
+    def _handler(target_loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+        exc = context.get("exception")
+        message = str(context.get("message") or "")
+        if (
+            isinstance(exc, ConnectionResetError)
+            and getattr(exc, "winerror", None) == 10054
+            and "_call_connection_lost" in message
+        ):
+            return
+        if default_handler is not None:
+            default_handler(target_loop, context)
+        else:
+            target_loop.default_exception_handler(context)
+
+    loop.set_exception_handler(_handler)
+
+
+def _write_state_file(state_file: str, host: str, port: int, token: str | None) -> None:
+    state_dir = os.path.dirname(state_file)
+    if state_dir:
+        os.makedirs(state_dir, exist_ok=True)
+    payload = {
+        "pid": os.getpid(),
+        "host": host,
+        "port": port,
+        "version": get_package_version(),
+        "server_flavor": SERVER_FLAVOR,
+        "protocol_version": PROTOCOL_VERSION,
+        "token": token or "",
+        "started_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    tmp_path = f"{state_file}.{os.getpid()}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2)
+    os.replace(tmp_path, state_file)
+
+
+def _remove_state_file_if_owned(state_file: str | None) -> None:
+    if not state_file:
+        return
+    try:
+        if not os.path.exists(state_file):
+            return
+        with open(state_file, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        if isinstance(data, dict) and data.get("pid") == os.getpid():
+            os.remove(state_file)
+    except Exception:
+        pass
+
+
+def _run_http_server(host: str, port: int) -> None:
+    global _active_uvicorn_server
+    import uvicorn
+
+    app = mcp.http_app(transport="http")
+    sockets = _create_loopback_sockets(host, port)
+    bind_host = DEFAULT_HTTP_HOST if host.strip().lower() in _LOOPBACK_HOSTS else host
+    uvicorn_cfg = uvicorn.Config(
+        app,
+        host=bind_host,
+        port=port,
+        ws_max_size=64 * 1024 * 1024,
+        ws_ping_interval=25.0,
+        ws_ping_timeout=35.0,
+    )
+    server = uvicorn.Server(uvicorn_cfg)
+    _active_uvicorn_server = server
+
+    async def _serve() -> None:
+        _install_windows_proactor_exception_filter(asyncio.get_running_loop())
+        await server.serve(sockets=sockets)
+
+    try:
+        asyncio.run(_serve())
+    finally:
+        _active_uvicorn_server = None
+        if sockets:
+            for sock in sockets:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+
 def main():
     """Entry point for uvx and console scripts."""
     parser = argparse.ArgumentParser(
@@ -300,7 +495,7 @@ Environment Variables:
   UNITY_MCP_DEFAULT_INSTANCE   Default Unity instance to target (project name, hash, or 'Name@hash')
   UNITY_MCP_SKIP_STARTUP_CONNECT   Skip initial Unity connection attempt (set to 1/true/yes/on)
   UNITY_MCP_TRANSPORT   Transport protocol: stdio or http (default: stdio)
-  UNITY_MCP_HTTP_URL   HTTP server URL (default: http://localhost:8080)
+  UNITY_MCP_HTTP_URL   HTTP server URL (default: http://127.0.0.1:18080)
   UNITY_MCP_HTTP_HOST   HTTP server host (overrides URL host)
   UNITY_MCP_HTTP_PORT   HTTP server port (overrides URL port)
 
@@ -309,13 +504,13 @@ Examples:
   python -m src.server --default-instance "MyProject"
 
   # Start with HTTP transport
-  python -m src.server --transport http --http-url http://localhost:8080
+  python -m src.server --transport http --http-url http://127.0.0.1:18080
 
   # Start with stdio transport (default)
   python -m src.server --transport stdio
 
   # Use environment variable for transport
-  UNITY_MCP_TRANSPORT=http UNITY_MCP_HTTP_URL=http://localhost:9000 python -m src.server
+  UNITY_MCP_TRANSPORT=http UNITY_MCP_HTTP_URL=http://127.0.0.1:18080 python -m src.server
         """
     )
     parser.add_argument(
@@ -336,9 +531,9 @@ Examples:
     parser.add_argument(
         "--http-url",
         type=str,
-        default="http://localhost:8080",
+        default=DEFAULT_HTTP_URL,
         metavar="URL",
-        help="HTTP server URL (default: http://localhost:8080). "
+        help=f"HTTP server URL (default: {DEFAULT_HTTP_URL}). "
              "Can also set via UNITY_MCP_HTTP_URL environment variable."
     )
     parser.add_argument(
@@ -373,6 +568,14 @@ Examples:
         help="Optional path where the server will write its PID on startup. "
              "Used by Unity to stop the exact process it launched when running in a terminal."
     )
+    parser.add_argument(
+        "--state-file",
+        type=str,
+        default=None,
+        metavar="PATH",
+        help="Optional JSON file path where the server writes machine-wide runtime metadata "
+             "(PID, port, version, flavor, shutdown token) for cross-project upgrades."
+    )
 
     args = parser.parse_args()
 
@@ -393,14 +596,14 @@ Examples:
 
     # Allow individual host/port to override URL components
     http_host = args.http_host or os.environ.get(
-        "UNITY_MCP_HTTP_HOST") or parsed_url.hostname or "localhost"
+        "UNITY_MCP_HTTP_HOST") or parsed_url.hostname or DEFAULT_HTTP_HOST
     http_port = args.http_port or (int(os.environ.get("UNITY_MCP_HTTP_PORT")) if os.environ.get(
-        "UNITY_MCP_HTTP_PORT") else None) or parsed_url.port or 8080
+        "UNITY_MCP_HTTP_PORT") else None) or parsed_url.port or DEFAULT_HTTP_PORT
 
     os.environ["UNITY_MCP_HTTP_HOST"] = http_host
     os.environ["UNITY_MCP_HTTP_PORT"] = str(http_port)
 
-    # Optional lifecycle handshake for Unity-managed terminal launches
+    # Optional lifecycle handshake for Unity-managed launches
     if args.unity_instance_token:
         os.environ["UNITY_MCP_INSTANCE_TOKEN"] = args.unity_instance_token
     if args.pidfile:
@@ -414,7 +617,7 @@ Examples:
             logger.warning(
                 "Failed to write pidfile '%s': %s", args.pidfile, exc)
 
-    if args.http_url != "http://localhost:8080":
+    if args.http_url != DEFAULT_HTTP_URL:
         logger.info(f"HTTP URL set to: {http_url}")
     if args.http_host:
         logger.info(f"HTTP host override: {http_host}")
@@ -423,26 +626,26 @@ Examples:
 
     # Determine transport mode
     if transport_mode == 'http':
-        # Use HTTP transport for FastMCP
-        transport = 'http'
-        # Use the parsed host and port from URL/args
-        http_url = os.environ.get("UNITY_MCP_HTTP_URL", args.http_url)
-        parsed_url = urlparse(http_url)
-        host = args.http_host or os.environ.get(
-            "UNITY_MCP_HTTP_HOST") or parsed_url.hostname or "localhost"
-        port = args.http_port or (int(os.environ.get("UNITY_MCP_HTTP_PORT")) if os.environ.get(
-            "UNITY_MCP_HTTP_PORT") else None) or parsed_url.port or 8080
+        host = http_host
+        port = http_port
+        _server_runtime_info["host"] = DEFAULT_HTTP_HOST if host.strip().lower() in _LOOPBACK_HOSTS else host
+        _server_runtime_info["port"] = port
+        if args.state_file:
+            try:
+                _write_state_file(
+                    args.state_file,
+                    _server_runtime_info["host"],
+                    port,
+                    args.unity_instance_token or os.environ.get("UNITY_MCP_INSTANCE_TOKEN"),
+                )
+            except Exception as exc:
+                logger.warning("Failed to write state file '%s': %s", args.state_file, exc)
         _warn_if_remote_host(host)
         logger.info(f"Starting FastMCP with HTTP transport on {host}:{port}")
-        # Large hierarchy dumps and screenshots can exceed uvicorn's default
-        # 16MB websocket frame limit, which would kill the plugin connection
-        # with a 1009 close. Raise the cap for the local trusted link.
-        mcp.run(
-            transport=transport,
-            host=host,
-            port=port,
-            uvicorn_config={"ws_max_size": 64 * 1024 * 1024},
-        )
+        try:
+            _run_http_server(host, port)
+        finally:
+            _remove_state_file_if_owned(args.state_file)
     else:
         # Use stdio transport for traditional MCP
         logger.info("Starting FastMCP with stdio transport")

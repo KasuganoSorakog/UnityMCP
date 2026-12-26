@@ -28,27 +28,27 @@
                         <ui:Button name="browse-uv-button" text="选择" class="icon-button" />
                         <ui:Button name="clear-uv-button" text="清除" class="icon-button" />
                     </ui:VisualElement>
-                    <ui:Label text="本地 Server 源码:" class="advanced-label" style="margin-top: 10px;" />
-                    <ui:Label text="私有化版本默认使用项目内 Tools/MCPForUnityServer，不再从 GitHub 或 PyPI 拉取 Server。" class="help-text" />
+                    <ui:Label text="中心 Server 目录:" class="advanced-label" style="margin-top: 10px;" />
+                    <ui:Label text="默认自动同步到本机共享运行时目录，全机共用一个中心 Server，不再向每个项目拷贝运行文件。" class="help-text" />
                     <ui:VisualElement class="override-row">
-                        <ui:Label text="Server 目录:" class="override-label" />
+                        <ui:Label text="自定义覆盖目录（可选）:" class="override-label" />
                     </ui:VisualElement>
                     <ui:VisualElement class="path-override-controls">
-                        <ui:TextField name="git-url-override" placeholder-text="例如: E:/Project/Tools/MCPForUnityServer" class="override-field" />
+                        <ui:TextField name="git-url-override" placeholder-text="留空使用本机共享目录" class="override-field" />
                         <ui:Button name="browse-git-url-button" text="选择" class="icon-button" />
                         <ui:Button name="clear-git-url-button" text="清除" class="icon-button" />
                     </ui:VisualElement>
-                    <ui:Label text="默认目录: Tools/MCPForUnityServer" class="help-text" style="margin-top: 5px;" />
+                    <ui:Label text="默认共享目录: Windows %LOCALAPPDATA%/SoraUnityMCP/Server；macOS ~/Library/Application Support/SoraUnityMCP/Server" class="help-text" style="margin-top: 5px;" />
 
                     <ui:Label text="本地调试:" class="advanced-label" style="display: none; margin-top: 10px;" />
-                    <ui:Label text="私有化版本已禁用 uvx 远端刷新参数。" class="help-text" style="display: none;" />
+                    <ui:Label text="已禁用 uvx 远端刷新参数。" class="help-text" style="display: none;" />
                     <ui:VisualElement class="setting-row" style="display: none;">
                         <ui:Label text="强制重新构建本地 Server:" class="setting-label" />
                         <ui:Toggle name="dev-mode-force-refresh-toggle" class="setting-toggle" />
                     </ui:VisualElement>
 
                     <ui:Label text="本地包部署:" class="advanced-label" style="margin-top: 12px;" />
-                    <ui:Label text="将另一份 MCPForUnity 包复制到当前项目的 Packages 位置，适合维护私有版本。" class="help-text" />
+                    <ui:Label text="将另一份 Sora Unity MCP 包复制到当前项目的 Packages 位置，适合本地调试或离线更新。" class="help-text" />
                     <ui:VisualElement class="override-row">
                         <ui:Label text="源包目录:" class="override-label" />
                     </ui:VisualElement>

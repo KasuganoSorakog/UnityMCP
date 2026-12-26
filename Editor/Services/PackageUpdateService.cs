@@ -6,7 +6,7 @@ using UnityEditor;
 namespace MCPForUnity.Editor.Services
 {
     /// <summary>
-    /// Private-build update service. Remote update checks are disabled for this customized package.
+    /// Package update service. Updates are managed via Unity Package Manager / Git branches.
     /// </summary>
     public class PackageUpdateService : IPackageUpdateService
     {
@@ -21,7 +21,7 @@ namespace MCPForUnity.Editor.Services
                 CheckSucceeded = true,
                 LatestVersion = currentVersion,
                 UpdateAvailable = false,
-                Message = "私有定制版已关闭远端版本检查。"
+                Message = "当前通过 Unity Package Manager / Git 分支管理版本更新。"
             };
         }
 

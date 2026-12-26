@@ -71,13 +71,13 @@ namespace MCPForUnity.Editor.Services
 
                 if (mode == TransportMode.Http)
                 {
-                    // HTTP 模式下端口来自中心 Server 的 base URL（默认 8080），不再回退到 legacy stdio 端口
+                    // HTTP 模式下端口来自中心 Server 的 base URL（默认 18080），不再回退到 legacy stdio 端口
                     if (Uri.TryCreate(HttpEndpointUtility.GetBaseUrl(), UriKind.Absolute, out var baseUri) && baseUri.Port > 0)
                     {
                         return baseUri.Port;
                     }
 
-                    return 8080;
+                    return 18080;
                 }
 
                 // Legacy fallback while the stdio bridge is still in play
@@ -94,8 +94,10 @@ namespace MCPForUnity.Editor.Services
             try
             {
                 // 用户从面板主动连接时，解除域重载/断线后的手动连接保护，并清除本工程的被顶替标记。
-                EditorPrefs.DeleteKey(EditorPrefKeys.ManualReconnectRequired);
-                EditorPrefs.DeleteKey(EditorPrefKeys.SupersededPrefix + ProjectIdentityUtility.GetProjectHash());
+                McpProjectRuntimeState.SetManualReconnectRequired(false);
+                McpProjectRuntimeState.SetSuperseded(false);
+                try { EditorPrefs.DeleteKey(EditorPrefKeys.ManualReconnectRequired); } catch { }
+                try { EditorPrefs.DeleteKey(EditorPrefKeys.SupersededPrefix + ProjectIdentityUtility.GetProjectHash()); } catch { }
 
                 // Treat transports as mutually exclusive for user-driven session starts:
                 // stop the *other* transport first to avoid duplicated sessions (e.g. stdio lingering when switching to HTTP).
@@ -134,7 +136,7 @@ namespace MCPForUnity.Editor.Services
             try
             {
                 var mode = ResolvePreferredMode();
-                await _transportManager.StopAsync(mode);
+                await _transportManager.StopAsync(mode, "manual_disconnect");
             }
             catch (Exception ex)
             {

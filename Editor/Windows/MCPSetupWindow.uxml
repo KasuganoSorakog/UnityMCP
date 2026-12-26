@@ -7,7 +7,7 @@
         <ui:VisualElement class="section">
             <ui:Label text="系统依赖" class="section-title" />
             <ui:VisualElement class="section-content">
-                <ui:Label text="UnityMCP 需要 Python 3.10+ 和 UV/uvx 才能启动本地私有 Server。" class="help-text description-text" />
+                <ui:Label text="Sora Unity MCP 需要 uv/uvx（自动管理 Python 3.11–3.14 运行时）才能启动中心 Server。" class="help-text description-text" />
                 
                 <!-- Dependency Status -->
                 <ui:VisualElement name="dependency-list">

@@ -1,60 +1,167 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using MCPForUnity.Editor.Helpers;
+using UnityEditor;
 using UnityEngine;
 using PackageInfo = UnityEditor.PackageManager.PackageInfo;
 
 namespace MCPForUnity.Editor.Services
 {
     /// <summary>
-    /// Ensures the project-local MCP server sources (Tools/MCPForUnityServer) exist and
-    /// match the server version bundled inside this package (Server~ folder).
-    /// First launch deploys automatically; package upgrades re-sync sources while
-    /// preserving the project's .venv so uv can incrementally refresh dependencies.
+    /// Deploys and synchronizes the bundled Python MCP server (Server~) into a
+    /// machine-wide shared runtime directory (e.g. %LOCALAPPDATA%/SoraUnityMCP/Server),
+    /// or optionally into a project-local directory when explicitly configured.
+    ///
+    /// Thread-safe: main-thread-only Unity APIs (PackageInfo, Application.dataPath)
+    /// are warmed up on [InitializeOnLoad] so background auto-start tasks never throw.
     /// </summary>
+    [InitializeOnLoad]
     public static class ServerDeploymentService
     {
         private const string PackageServerFolderName = "Server~";
-
-        // 部署完成标记：拷贝全部完成后才写入（内容为版本号）。中途崩溃的同步
-        // 不会留下它，因此"版本号一致但半拷贝"的树能被指纹检出并自愈。
         private const string DeployStampFileName = ".mcp-deploy-stamp";
+        private const string DeployMutexName = "Local\\SoraUnityMCP.DeployLock";
 
-        // Directory names never copied from the package and never deleted from the project
-        // (.venv is preserved on resync so dependencies do not need a full reinstall).
+        // Preserved across source syncs so uv can incrementally update dependencies.
         private static readonly string[] ExcludedDirectoryNames = { ".venv", "__pycache__", ".pytest_cache", "build" };
+
+        private static string s_cachedBundledServerPath;
+        private static string s_cachedProjectRootPath;
+
+        static ServerDeploymentService()
+        {
+            WarmupMainThreadCache();
+        }
+
+        internal static void WarmupMainThreadCache()
+        {
+            try
+            {
+                string dataPath = Application.dataPath;
+                if (!string.IsNullOrEmpty(dataPath))
+                {
+                    s_cachedProjectRootPath = Path.GetFullPath(Path.Combine(dataPath, ".."));
+                }
+            }
+            catch { }
+
+            try
+            {
+                var packageInfo = PackageInfo.FindForAssembly(typeof(ServerDeploymentService).Assembly);
+                if (packageInfo != null && !string.IsNullOrEmpty(packageInfo.resolvedPath))
+                {
+                    string candidate = Path.Combine(packageInfo.resolvedPath, PackageServerFolderName);
+                    if (Directory.Exists(candidate))
+                    {
+                        s_cachedBundledServerPath = candidate;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// Per-user, machine-wide SoraUnityMCP runtime root directory.
+        /// Keeps all Unity projects clean (no Tools/MCPForUnityServer clutter) and
+        /// shares a single .venv across every Unity project on the machine.
+        /// </summary>
+        public static string GetMachineDataRoot()
+        {
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            {
+                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (string.IsNullOrWhiteSpace(localAppData))
+                {
+                    localAppData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "AppData", "Local");
+                }
+                return Path.Combine(localAppData, "SoraUnityMCP");
+            }
+
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+            {
+                string home = Environment.GetFolderPath(Environment.SpecialFolder.Personal);
+                return Path.Combine(home, "Library", "Application Support", "SoraUnityMCP");
+            }
+
+            string xdgData = Environment.GetEnvironmentVariable("XDG_DATA_HOME");
+            if (string.IsNullOrWhiteSpace(xdgData))
+            {
+                string home = Environment.GetFolderPath(Environment.SpecialFolder.Personal);
+                xdgData = Path.Combine(home, ".local", "share");
+            }
+            return Path.Combine(xdgData, "SoraUnityMCP");
+        }
+
+        public static string GetSharedServerPath() => Path.Combine(GetMachineDataRoot(), "Server");
+
+        public static string GetSharedRunStateDirectory()
+        {
+            string dir = Path.Combine(GetMachineDataRoot(), "RunState");
+            Directory.CreateDirectory(dir);
+            return dir;
+        }
+
+        public static string GetSharedLogDirectory()
+        {
+            string dir = Path.Combine(GetMachineDataRoot(), "Logs");
+            Directory.CreateDirectory(dir);
+            return dir;
+        }
 
         public static string GetProjectServerPath()
         {
-            string projectRoot = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
+            string projectRoot = !string.IsNullOrEmpty(s_cachedProjectRootPath)
+                ? s_cachedProjectRootPath
+                : McpProjectSettings.CachedProjectRootPath;
             return Path.Combine(projectRoot, "Tools", "MCPForUnityServer");
         }
 
         /// <summary>
-        /// Locates the bundled Server~ folder via the package manager resolved path,
-        /// which works for both embedded (Packages/...) and git-installed (PackageCache) packages.
+        /// Locates the bundled Server~ folder. Safe to call from any thread after [InitializeOnLoad].
         /// </summary>
         public static string GetBundledServerPath()
         {
-            var packageInfo = PackageInfo.FindForAssembly(typeof(ServerDeploymentService).Assembly);
-            if (packageInfo == null || string.IsNullOrEmpty(packageInfo.resolvedPath))
+            if (!string.IsNullOrEmpty(s_cachedBundledServerPath) && Directory.Exists(s_cachedBundledServerPath))
             {
-                return null;
+                return s_cachedBundledServerPath;
             }
 
-            string candidate = Path.Combine(packageInfo.resolvedPath, PackageServerFolderName);
-            return Directory.Exists(candidate) ? candidate : null;
+            try
+            {
+                var packageInfo = PackageInfo.FindForAssembly(typeof(ServerDeploymentService).Assembly);
+                if (packageInfo != null && !string.IsNullOrEmpty(packageInfo.resolvedPath))
+                {
+                    string candidate = Path.Combine(packageInfo.resolvedPath, PackageServerFolderName);
+                    if (Directory.Exists(candidate))
+                    {
+                        s_cachedBundledServerPath = candidate;
+                        return candidate;
+                    }
+                }
+            }
+            catch { }
+
+            return null;
         }
 
         /// <summary>
-        /// Makes sure Tools/MCPForUnityServer exists and is in sync with the bundled Server~ sources.
-        /// Returns true when the project-local server sources are ready to run.
+        /// Ensures the managed server directory (machine-wide shared runtime by default,
+        /// or project-local when explicitly targeted) is deployed and up to date.
+        /// Never downgrades a strictly newer shared deployment.
         /// </summary>
-        public static bool EnsureProjectLocalServer(out string message)
+        public static bool EnsureServerDeployed(string targetPath, bool allowDowngrade, out string message)
         {
             message = null;
+            if (string.IsNullOrWhiteSpace(targetPath))
+            {
+                targetPath = GetSharedServerPath();
+            }
 
             string bundledPath = GetBundledServerPath();
             if (string.IsNullOrEmpty(bundledPath))
@@ -70,24 +177,53 @@ namespace MCPForUnity.Editor.Services
                 return false;
             }
 
-            string projectPath = GetProjectServerPath();
-            string projectPyproject = Path.Combine(projectPath, "pyproject.toml");
+            string bundledFingerprint = ComputeSourceFingerprint(bundledPath);
+            string expectedStamp = $"{bundledVersion}|{bundledFingerprint}";
 
-            if (File.Exists(projectPyproject))
-            {
-                string projectVersion = ReadServerVersion(projectPyproject);
-                if (string.Equals(projectVersion, bundledVersion, StringComparison.Ordinal)
-                    && IsDeploymentComplete(projectPath, requireWheelhouse: HasWheelhouse(bundledPath)))
-                {
-                    // 已部署且版本一致，直接使用项目内服务端。
-                    return true;
-                }
-            }
-
+            Mutex mutex = null;
+            bool lockTaken = false;
             try
             {
-                SyncServerSources(bundledPath, projectPath, bundledVersion);
-                message = $"已自动部署/同步 MCP Server 源码到 {projectPath}（版本 {bundledVersion}）。";
+                try
+                {
+                    mutex = new Mutex(false, DeployMutexName);
+                    try
+                    {
+                        lockTaken = mutex.WaitOne(TimeSpan.FromSeconds(30));
+                    }
+                    catch (AbandonedMutexException)
+                    {
+                        lockTaken = true;
+                    }
+                }
+                catch
+                {
+                    // On platforms without named cross-process mutex support, continue best-effort.
+                    lockTaken = false;
+                }
+
+                string targetPyproject = Path.Combine(targetPath, "pyproject.toml");
+                bool requireWheelhouse = HasWheelhouse(bundledPath);
+                if (File.Exists(targetPyproject) && IsDeploymentComplete(targetPath, requireWheelhouse))
+                {
+                    string targetVersion = ReadServerVersion(targetPyproject);
+                    string targetStamp = ReadDeployStamp(targetPath);
+
+                    if (!allowDowngrade && CompareVersions(targetVersion, bundledVersion) > 0)
+                    {
+                        // Shared runtime is strictly newer than this project's package: never downgrade it.
+                        return true;
+                    }
+
+                    if (string.Equals(targetVersion, bundledVersion, StringComparison.Ordinal)
+                        && string.Equals(targetStamp, expectedStamp, StringComparison.Ordinal))
+                    {
+                        return true;
+                    }
+                }
+
+                SyncServerSources(bundledPath, targetPath, expectedStamp);
+                message = $"已同步共享 MCP Server 运行时到 {targetPath}（版本 {bundledVersion}）。";
                 McpLog.Info(message);
                 return true;
             }
@@ -97,31 +233,98 @@ namespace MCPForUnity.Editor.Services
                 McpLog.Error(message);
                 return false;
             }
+            finally
+            {
+                if (lockTaken && mutex != null)
+                {
+                    try { mutex.ReleaseMutex(); } catch { }
+                }
+                mutex?.Dispose();
+            }
         }
+
+        public static bool EnsureProjectLocalServer(out string message)
+        {
+            return EnsureServerDeployed(GetProjectServerPath(), allowDowngrade: true, out message);
+        }
+
+        public static bool EnsureSharedServer(out string message)
+        {
+            return EnsureServerDeployed(GetSharedServerPath(), allowDowngrade: false, out message);
+        }
+
+        public static bool HasRunnableServer(string targetPath)
+        {
+            return !string.IsNullOrWhiteSpace(targetPath)
+                && IsDeploymentComplete(targetPath, requireWheelhouse: HasWheelhouse(GetBundledServerPath()));
+        }
+
+        public static bool HasRunnableProjectServer() =>
+            IsDeploymentComplete(GetProjectServerPath(), requireWheelhouse: HasWheelhouse(GetBundledServerPath()));
+
+        public static bool HasRunnableSharedServer() =>
+            IsDeploymentComplete(GetSharedServerPath(), requireWheelhouse: HasWheelhouse(GetBundledServerPath()));
 
         /// <summary>
-        /// Minimal integrity fingerprint: a deploy interrupted mid-copy (crash, disk
-        /// full, killed editor) can leave a version-matching but incomplete tree,
-        /// which would otherwise never self-heal because the versions compare equal.
-        /// The stamp file is written only after the full copy completes, and the
-        /// delete phase removes it first — so its presence proves completeness.
+        /// Numeric dot-separated version comparison (e.g. 20261028.0.0 vs 20260921.9.0).
+        /// Strips any "+build" metadata first. Returns &lt;0 if a &lt; b, 0 if equal, &gt;0 if a &gt; b.
         /// </summary>
-        private static bool IsDeploymentComplete(string projectPath, bool requireWheelhouse)
+        public static int CompareVersions(string a, string b)
         {
-            // 目录指纹与包内 Server~/src 的实际目录（core/models/services/transport/utils）及 tests 一一对齐
-            return File.Exists(Path.Combine(projectPath, "uv.lock"))
-                && File.Exists(Path.Combine(projectPath, "src", "main.py"))
-                && Directory.Exists(Path.Combine(projectPath, "src", "core"))
-                && Directory.Exists(Path.Combine(projectPath, "src", "models"))
-                && Directory.Exists(Path.Combine(projectPath, "src", "services"))
-                && Directory.Exists(Path.Combine(projectPath, "src", "transport"))
-                && Directory.Exists(Path.Combine(projectPath, "src", "utils"))
-                && Directory.Exists(Path.Combine(projectPath, "tests"))
-                && File.Exists(Path.Combine(projectPath, DeployStampFileName))
-                && (!requireWheelhouse || HasWheelhouse(projectPath));
+            string na = StripVersionSuffix(a);
+            string nb = StripVersionSuffix(b);
+            if (string.Equals(na, nb, StringComparison.OrdinalIgnoreCase))
+            {
+                return 0;
+            }
+            if (string.IsNullOrEmpty(na)) return -1;
+            if (string.IsNullOrEmpty(nb)) return 1;
+
+            string[] partsA = na.Split('.');
+            string[] partsB = nb.Split('.');
+            int count = Math.Max(partsA.Length, partsB.Length);
+            for (int i = 0; i < count; i++)
+            {
+                string pa = i < partsA.Length ? partsA[i] : "0";
+                string pb = i < partsB.Length ? partsB[i] : "0";
+                bool okA = long.TryParse(pa, out long numA);
+                bool okB = long.TryParse(pb, out long numB);
+                int cmp = (okA && okB)
+                    ? numA.CompareTo(numB)
+                    : string.Compare(pa, pb, StringComparison.OrdinalIgnoreCase);
+                if (cmp != 0)
+                {
+                    return cmp;
+                }
+            }
+            return 0;
         }
 
-        private static bool HasWheelhouse(string serverRoot)
+        internal static string StripVersionSuffix(string version)
+        {
+            if (string.IsNullOrEmpty(version))
+            {
+                return string.Empty;
+            }
+            int plusIndex = version.IndexOf('+');
+            return (plusIndex >= 0 ? version.Substring(0, plusIndex) : version).Trim();
+        }
+
+        private static bool IsDeploymentComplete(string targetPath, bool requireWheelhouse = false)
+        {
+            return File.Exists(Path.Combine(targetPath, "uv.lock"))
+                && File.Exists(Path.Combine(targetPath, "pyproject.toml"))
+                && File.Exists(Path.Combine(targetPath, "src", "main.py"))
+                && Directory.Exists(Path.Combine(targetPath, "src", "core"))
+                && Directory.Exists(Path.Combine(targetPath, "src", "models"))
+                && Directory.Exists(Path.Combine(targetPath, "src", "services"))
+                && Directory.Exists(Path.Combine(targetPath, "src", "transport"))
+                && Directory.Exists(Path.Combine(targetPath, "src", "utils"))
+                && File.Exists(Path.Combine(targetPath, DeployStampFileName))
+                && (!requireWheelhouse || HasWheelhouse(targetPath));
+        }
+
+        internal static bool HasWheelhouse(string serverRoot)
         {
             if (string.IsNullOrEmpty(serverRoot))
             {
@@ -133,29 +336,78 @@ namespace MCPForUnity.Editor.Services
                 && Directory.EnumerateFiles(wheelhouse, "*.whl").Any();
         }
 
-        /// <summary>
-        /// True when the project-local server deployment is complete enough to run.
-        /// Fallback for when a re-sync attempt fails (transient IO errors etc.):
-        /// an existing good deployment should still be usable instead of hard-failing START.
-        /// </summary>
-        public static bool HasRunnableProjectServer()
+        private static string ReadDeployStamp(string targetPath)
         {
-            return IsDeploymentComplete(
-                GetProjectServerPath(),
-                requireWheelhouse: HasWheelhouse(GetBundledServerPath()));
+            try
+            {
+                string stampPath = Path.Combine(targetPath, DeployStampFileName);
+                return File.Exists(stampPath) ? File.ReadAllText(stampPath).Trim() : null;
+            }
+            catch
+            {
+                return null;
+            }
         }
 
-        /// <summary>
-        /// Mirrors bundled sources into the project directory, preserving .venv.
-        /// Everything else under the target is deleted first so removed files cannot
-        /// linger as ghost tools/resources (the server auto-discovers .py files).
-        /// </summary>
-        private static void SyncServerSources(string sourceRoot, string targetRoot, string version)
+        private static string ComputeSourceFingerprint(string sourceRoot)
+        {
+            try
+            {
+                using var sha = SHA256.Create();
+                var files = Directory.GetFiles(sourceRoot, "*", SearchOption.AllDirectories)
+                    .Where(path =>
+                    {
+                        string rel = path.Substring(sourceRoot.Length).TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                        string[] segments = rel.Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries);
+                        if (segments.Any(seg => IsExcluded(seg) || seg.EndsWith(".egg-info", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            return false;
+                        }
+                        if (rel.EndsWith(".pyc", StringComparison.OrdinalIgnoreCase) || rel.EndsWith(".pyo", StringComparison.OrdinalIgnoreCase))
+                        {
+                            return false;
+                        }
+                        return true;
+                    })
+                    .OrderBy(path => path, StringComparer.OrdinalIgnoreCase);
+
+                foreach (string file in files)
+                {
+                    string relNorm = file.Substring(sourceRoot.Length)
+                        .TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                        .Replace('\\', '/');
+                    byte[] nameBytes = Encoding.UTF8.GetBytes(relNorm + "\n");
+                    sha.TransformBlock(nameBytes, 0, nameBytes.Length, null, 0);
+                    if (relNorm.EndsWith(".whl", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Hash filename + byte length for bundled binary wheels to keep startup fingerprint fast.
+                        byte[] sizeBytes = Encoding.UTF8.GetBytes(new FileInfo(file).Length.ToString(System.Globalization.CultureInfo.InvariantCulture) + "\n");
+                        sha.TransformBlock(sizeBytes, 0, sizeBytes.Length, null, 0);
+                    }
+                    else
+                    {
+                        byte[] contentBytes = File.ReadAllBytes(file);
+                        sha.TransformBlock(contentBytes, 0, contentBytes.Length, null, 0);
+                    }
+                }
+
+                sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+                var sb = new StringBuilder(16);
+                for (int i = 0; i < 8 && i < sha.Hash.Length; i++)
+                {
+                    sb.Append(sha.Hash[i].ToString("x2"));
+                }
+                return sb.ToString();
+            }
+            catch
+            {
+                return "nofp";
+            }
+        }
+
+        private static void SyncServerSources(string sourceRoot, string targetRoot, string stamp)
         {
             Directory.CreateDirectory(targetRoot);
-
-            // Perforce 等版本管控下检出的文件带只读属性：同步前递归清除，
-            // 否则删除/覆盖目标文件会抛 IOException
             ClearReadOnlyAttributes(targetRoot);
 
             foreach (string dir in Directory.GetDirectories(targetRoot))
@@ -164,39 +416,26 @@ namespace MCPForUnity.Editor.Services
                 {
                     continue;
                 }
-
                 Directory.Delete(dir, recursive: true);
             }
 
             foreach (string file in Directory.GetFiles(targetRoot))
             {
-                // .gitignore 由部署器按项目需要写入（且可能已被项目自定义），不属于同步源，保留
                 if (string.Equals(Path.GetFileName(file), ".gitignore", StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
-
                 File.Delete(file);
             }
 
             CopyDirectoryFiltered(sourceRoot, targetRoot);
             WriteGitignoreIfMissing(targetRoot);
-
-            // 完成标记最后写入：同步中途崩溃时标记缺失，下次启动指纹检出半拷贝并自愈
-            File.WriteAllText(Path.Combine(targetRoot, DeployStampFileName), version + "\n");
+            File.WriteAllText(Path.Combine(targetRoot, DeployStampFileName), stamp + "\n");
         }
 
-        /// <summary>
-        /// Recursively clears the ReadOnly attribute on the target tree so synced-out
-        /// files (e.g. Perforce checkouts) can be deleted/overwritten without IOException.
-        /// </summary>
         private static void ClearReadOnlyAttributes(string rootDir)
         {
-            if (!Directory.Exists(rootDir))
-            {
-                return;
-            }
-
+            if (!Directory.Exists(rootDir)) return;
             ClearReadOnlyAttributesRecursive(rootDir);
         }
 
@@ -213,36 +452,20 @@ namespace MCPForUnity.Editor.Services
 
             foreach (string subDir in Directory.GetDirectories(dir))
             {
-                // 跳过 .venv 等保留目录：同步不会删除/覆盖它们，
-                // 遍历 venv 内上万文件只会徒增编辑器卡顿
-                if (IsExcluded(Path.GetFileName(subDir)))
-                {
-                    continue;
-                }
-
+                if (IsExcluded(Path.GetFileName(subDir))) continue;
                 var attributes = File.GetAttributes(subDir);
                 if ((attributes & FileAttributes.ReadOnly) != 0)
                 {
                     File.SetAttributes(subDir, attributes & ~FileAttributes.ReadOnly);
                 }
-
                 ClearReadOnlyAttributesRecursive(subDir);
             }
         }
 
-        /// <summary>
-        /// The deployed server directory contains generated artifacts (.venv, __pycache__,
-        /// egg-info, build) that must not be committed: drop a .gitignore on first deploy.
-        /// An existing .gitignore is left untouched to respect project-specific rules.
-        /// </summary>
         private static void WriteGitignoreIfMissing(string targetRoot)
         {
             string gitignorePath = Path.Combine(targetRoot, ".gitignore");
-            if (File.Exists(gitignorePath))
-            {
-                return;
-            }
-
+            if (File.Exists(gitignorePath)) return;
             try
             {
                 File.WriteAllText(gitignorePath, ".venv/\n__pycache__/\n*.egg-info\nbuild/\n" + DeployStampFileName + "\n");
@@ -259,11 +482,11 @@ namespace MCPForUnity.Editor.Services
 
             foreach (string file in Directory.GetFiles(sourceDir))
             {
-                if (file.EndsWith(".pyc", StringComparison.OrdinalIgnoreCase))
+                if (file.EndsWith(".pyc", StringComparison.OrdinalIgnoreCase)
+                    || file.EndsWith(".pyo", StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
-
                 File.Copy(file, Path.Combine(targetDir, Path.GetFileName(file)), overwrite: true);
             }
 
@@ -274,7 +497,6 @@ namespace MCPForUnity.Editor.Services
                 {
                     continue;
                 }
-
                 CopyDirectoryFiltered(dir, Path.Combine(targetDir, name));
             }
         }
@@ -288,19 +510,14 @@ namespace MCPForUnity.Editor.Services
                     return true;
                 }
             }
-
             return false;
         }
 
-        private static string ReadServerVersion(string pyprojectPath)
+        internal static string ReadServerVersion(string pyprojectPath)
         {
             try
             {
-                if (!File.Exists(pyprojectPath))
-                {
-                    return null;
-                }
-
+                if (!File.Exists(pyprojectPath)) return null;
                 string text = File.ReadAllText(pyprojectPath);
                 var match = Regex.Match(text, "(?m)^\\s*version\\s*=\\s*\"(?<v>[^\"]+)\"");
                 return match.Success ? match.Groups["v"].Value : null;

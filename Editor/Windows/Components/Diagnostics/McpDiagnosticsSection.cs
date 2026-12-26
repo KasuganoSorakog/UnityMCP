@@ -14,10 +14,18 @@ namespace MCPForUnity.Editor.Windows.Components.Diagnostics
 {
     internal sealed class McpDiagnosticsSection
     {
-        private static readonly HttpClient HttpClient = new()
+        private static readonly HttpClient LoopbackHttpClient = new(new HttpClientHandler { UseProxy = false })
         {
             Timeout = TimeSpan.FromSeconds(5)
         };
+
+        private static readonly HttpClient RemoteHttpClient = new()
+        {
+            Timeout = TimeSpan.FromSeconds(5)
+        };
+
+        private static HttpClient GetHttpClient(string baseUrl) =>
+            HttpEndpointUtility.IsLoopbackUrl(baseUrl) ? LoopbackHttpClient : RemoteHttpClient;
 
         private readonly VisualElement root;
         private readonly Button refreshButton;
@@ -89,8 +97,14 @@ namespace MCPForUnity.Editor.Windows.Components.Diagnostics
 
         private static async Task<JObject> FetchDiagnosticsAsync()
         {
-            string baseUrl = HttpEndpointUtility.GetBaseUrl().TrimEnd('/');
-            using var response = await HttpClient.GetAsync($"{baseUrl}/plugin/diagnostics");
+            string baseUrl = HttpEndpointUtility.GetLoopbackProbeBaseUrl();
+            var probe = await MCPServiceLocator.Server.ProbeServerHealthAsync();
+            if (probe.Status == ServerProbeStatus.ForeignServer)
+            {
+                throw new InvalidOperationException(probe.Details);
+            }
+
+            using var response = await GetHttpClient(baseUrl).GetAsync($"{baseUrl}/plugin/diagnostics");
             string body = await response.Content.ReadAsStringAsync();
 
             if (response.StatusCode == HttpStatusCode.NotFound)
@@ -104,7 +118,7 @@ namespace MCPForUnity.Editor.Windows.Components.Diagnostics
 
         private static async Task<JObject> FetchCompatibilityDiagnosticsAsync(string baseUrl)
         {
-            using var response = await HttpClient.GetAsync($"{baseUrl}/plugin/sessions");
+            using var response = await GetHttpClient(baseUrl).GetAsync($"{baseUrl}/plugin/sessions");
             string body = await response.Content.ReadAsStringAsync();
             response.EnsureSuccessStatusCode();
 

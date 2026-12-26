@@ -122,7 +122,7 @@ namespace MCPForUnity.Editor.Dependencies
             {
                 if (dep.Name == "Python")
                 {
-                    result.RecommendedActions.Add($"安装 Python 3.10+：{detector.GetPythonInstallUrl()}");
+                    result.RecommendedActions.Add($"安装 Python 3.11–3.14（推荐由 uv 自动下载管理）：{detector.GetPythonInstallUrl()}");
                 }
                 else if (dep.Name == "uv Package Manager")
                 {
@@ -130,7 +130,7 @@ namespace MCPForUnity.Editor.Dependencies
                 }
                 else if (dep.Name == "MCP Server")
                 {
-                    result.RecommendedActions.Add("MCP Server 会在需要时自动使用项目内的本地私有版本。");
+                    result.RecommendedActions.Add("MCP Server 会在首次启动时自动部署到本机共享中心运行时目录。");
                 }
             }
 

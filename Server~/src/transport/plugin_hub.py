@@ -26,6 +26,7 @@ from transport.models import (
     RegisterMessage,
     RegisterToolsMessage,
     PongMessage,
+    GoodbyeMessage,
     CommandResultMessage,
     SessionList,
     SessionDetails,
@@ -116,11 +117,17 @@ class PluginHub(WebSocketEndpoint):
     FAST_QUEUE_TIMEOUT = 2.0
     READ_CONSOLE_QUEUE_TIMEOUT = 5.0
     # Sessions with no inbound traffic for this long are evicted by the sweeper.
-    # Default = 3x the client keepalive interval; the client sends pongs from a
-    # background thread, so only a frozen/killed/disconnected editor goes stale.
+    # Default = 4x the 15s client keepalive interval, tolerating heavy VR asset
+    # import / Boehm GC pauses while still reclaiming dead editors quickly.
     # Overridable via UNITY_MCP_SESSION_STALE_SECONDS (clamped to >= 20s).
-    SESSION_STALE_SECONDS = 45.0
+    SESSION_STALE_SECONDS = 60.0
     SESSION_SWEEP_INTERVAL_SECONDS = 10.0
+    # Short server-side grace wait when a target Unity instance just disconnected
+    # (e.g., domain reload) so AI tool calls survive brief reloads transparently.
+    # Overridable via UNITY_MCP_RECONNECT_WAIT_SECONDS (0 disables waiting).
+    RECONNECT_WAIT_SECONDS = 8.0
+    RECONNECT_WINDOW_SECONDS = 45.0
+    DOMAIN_RELOAD_RECONNECT_WINDOW_SECONDS = 180.0
     # Close codes used when the server terminates a plugin connection.
     CLOSE_CODE_STALE_SESSION = 4408
     CLOSE_CODE_SESSION_SUPERSEDED = 4409
@@ -164,6 +171,9 @@ class PluginHub(WebSocketEndpoint):
     # close — without the notification it would auto-reconnect and the two
     # editors would keep superseding each other (ping-pong).
     _eviction_in_progress: set[str] = set()
+    _pending_disconnect_reasons: dict[str, str] = {}
+    _reconnect_events: dict[str, asyncio.Event] = {}
+    _any_register_event: asyncio.Event | None = None
     _loop: asyncio.AbstractEventLoop | None = None
     _scheduler: InstanceCommandScheduler | None = None
     _sweeper_task: asyncio.Task | None = None
@@ -184,6 +194,9 @@ class PluginHub(WebSocketEndpoint):
         cls._register_locks = {}
         cls._register_locks_guard = asyncio.Lock()
         cls._eviction_in_progress = set()
+        cls._pending_disconnect_reasons = {}
+        cls._reconnect_events = {}
+        cls._any_register_event = asyncio.Event()
         cls._scheduler = InstanceCommandScheduler()
 
     @classmethod
@@ -234,6 +247,8 @@ class PluginHub(WebSocketEndpoint):
                 await self._handle_register_tools(websocket, RegisterToolsMessage(**data))
             elif message_type == "pong":
                 await self._handle_pong(websocket, PongMessage(**data))
+            elif message_type == "goodbye":
+                await self._handle_goodbye(websocket, GoodbyeMessage(**data))
             elif message_type == "command_result":
                 await self._handle_command_result(websocket, CommandResultMessage(**data))
             else:
@@ -268,13 +283,17 @@ class PluginHub(WebSocketEndpoint):
         lock = cls._lock
         if lock is None:
             return
+        pending_reason: str | None = None
         async with lock:
             session_id = next(
                 (sid for sid, ws in cls._connections.items() if ws is websocket), None)
+            if session_id:
+                pending_reason = cls._pending_disconnect_reasons.pop(session_id, None)
         if session_id:
-            await cls._cleanup_session_locked(session_id, f"websocket_close_{close_code}")
+            reason = pending_reason or f"websocket_close_{close_code}"
+            await cls._cleanup_session_locked(session_id, reason)
             logger.info(
-                f"Plugin session {session_id} disconnected ({close_code})")
+                f"Plugin session {session_id} disconnected ({close_code}, reason={reason})")
 
     @classmethod
     async def _cleanup_session_locked(cls, session_id: str, reason: str | None = None) -> None:
@@ -288,6 +307,7 @@ class PluginHub(WebSocketEndpoint):
             return
         async with lock:
             cls._connections.pop(session_id, None)
+            cls._pending_disconnect_reasons.pop(session_id, None)
             # Fail-fast any in-flight commands for this session to avoid waiting
             # for COMMAND_TIMEOUT. Entries are popped here (not just failed) so a
             # send_command whose finally-block is cancelled twice cannot leak them.
@@ -788,6 +808,7 @@ class PluginHub(WebSocketEndpoint):
                     timeout=cls.REGISTER_ACK_SEND_TIMEOUT_SECONDS,
                 )
                 registry.record_connected(session)
+                cls._notify_session_registered(project_hash)
             except Exception:
                 await cls._cleanup_session_locked(session_id, "registration_ack_failed")
                 # The eviction below never runs on this path, so the old socket
@@ -897,6 +918,17 @@ class PluginHub(WebSocketEndpoint):
         # session that owns the websocket it arrived on.
         source_session_id = await cls._session_id_for_websocket(websocket)
         if source_session_id is None:
+            # Inform unregistered/evicted clients immediately so they don't
+            # keep displaying a false "Connected" status on a zombie socket.
+            if payload.expect_ack or payload.seq is not None:
+                try:
+                    await websocket.send_json({
+                        "type": "session_invalid",
+                        "reason": "not_registered",
+                        "seq": payload.seq,
+                    })
+                except Exception:
+                    pass
             return
         claimed_session_id = payload.session_id
         if claimed_session_id and claimed_session_id != source_session_id:
@@ -906,6 +938,194 @@ class PluginHub(WebSocketEndpoint):
                 source_session_id,
             )
         await registry.touch(source_session_id)
+        if payload.expect_ack or payload.seq is not None:
+            try:
+                await websocket.send_json({
+                    "type": "pong_ack",
+                    "session_id": source_session_id,
+                    "seq": payload.seq,
+                    "alive": True,
+                })
+            except Exception:
+                logger.debug(
+                    "Failed to send pong_ack for session %s",
+                    source_session_id,
+                    exc_info=True,
+                )
+
+    async def _handle_goodbye(self, websocket: WebSocket, payload: GoodbyeMessage) -> None:
+        """Record the plugin's intentional disconnect reason before socket close."""
+        cls = type(self)
+        lock = cls._lock
+        if lock is None:
+            return
+        source_session_id = await cls._session_id_for_websocket(websocket)
+        if source_session_id is None:
+            return
+        reason = (payload.reason or "manual_disconnect").strip()[:64] or "manual_disconnect"
+        async with lock:
+            cls._pending_disconnect_reasons[source_session_id] = reason
+        logger.info(
+            "Received goodbye from session %s (reason=%s)",
+            source_session_id,
+            reason,
+        )
+
+    @classmethod
+    def _notify_session_registered(cls, project_hash: str) -> None:
+        """Wake any callers waiting for a Unity project to reconnect."""
+        event = cls._reconnect_events.pop(project_hash, None)
+        if event is not None:
+            event.set()
+        any_event = cls._any_register_event
+        if any_event is not None:
+            any_event.set()
+            cls._any_register_event = asyncio.Event()
+
+    @classmethod
+    def _parse_target_hash(cls, unity_instance: str | None) -> str | None:
+        if not unity_instance:
+            return None
+        if "@" in unity_instance:
+            _, _, suffix = unity_instance.rpartition("@")
+            return suffix.strip() or None
+        return unity_instance.strip() or None
+
+    @classmethod
+    async def get_disconnect_info(cls, unity_instance: str | None):
+        """Return the last disconnect snapshot for ``unity_instance`` if known."""
+        if cls._registry is None:
+            return None
+        getter = getattr(cls._registry, "get_disconnected", None)
+        if not callable(getter):
+            return None
+        target_hash = cls._parse_target_hash(unity_instance)
+        if not target_hash:
+            return None
+        return await getter(target_hash)
+
+    @classmethod
+    async def describe_online_instances(cls) -> list[dict[str, Any]]:
+        """Return compact descriptors for all currently connected Unity editors."""
+        if cls._registry is None:
+            return []
+        sessions = await cls._registry.list_sessions()
+        items = [
+            {
+                "instance": f"{session.project_name}@{session.project_hash}",
+                "project_name": session.project_name,
+                "project_hash": session.project_hash,
+                "project_path": session.project_path,
+                "unity_version": session.unity_version,
+            }
+            for session in sessions.values()
+        ]
+        items.sort(key=lambda item: (str(item["project_name"]).lower(), str(item["project_hash"])))
+        return items
+
+    @classmethod
+    async def match_sessions_by_workspace(cls, workspace_roots: list[str]) -> list[str]:
+        """Return ``Name@hash`` identifiers of connected editors matching ``workspace_roots``."""
+        if cls._registry is None or not workspace_roots:
+            return []
+        matcher = getattr(cls._registry, "find_sessions_by_workspace", None)
+        if not callable(matcher):
+            return []
+        matched = await matcher(workspace_roots)
+        return [f"{session.project_name}@{session.project_hash}" for session in matched]
+
+    @classmethod
+    def _reconnect_wait_seconds(cls) -> float:
+        raw = os.environ.get("UNITY_MCP_RECONNECT_WAIT_SECONDS")
+        if raw is None:
+            return cls.RECONNECT_WAIT_SECONDS
+        try:
+            value = float(raw)
+        except ValueError:
+            logger.warning(
+                "Invalid UNITY_MCP_RECONNECT_WAIT_SECONDS=%r, using default %.1f",
+                raw,
+                cls.RECONNECT_WAIT_SECONDS,
+            )
+            return cls.RECONNECT_WAIT_SECONDS
+        return max(0.0, min(value, 30.0))
+
+    @classmethod
+    async def wait_for_reconnect(
+        cls,
+        unity_instance: str | None,
+        timeout_s: float | None = None,
+    ) -> str | None:
+        """Wait briefly for a recently disconnected Unity instance to reconnect.
+
+        Only waits when there is concrete disconnect history indicating a
+        transient interruption (especially ``domain_reload``) rather than an
+        intentional ``editor_shutdown`` / ``manual_disconnect`` or a never-seen
+        project. Returns the newly registered ``session_id`` or ``None``.
+        """
+        registry = cls._registry
+        if registry is None:
+            return None
+
+        wait_budget = cls._reconnect_wait_seconds() if timeout_s is None else max(0.0, timeout_s)
+        if wait_budget <= 0:
+            return None
+
+        target_hash = cls._parse_target_hash(unity_instance)
+        disconnected = None
+        if target_hash:
+            getter = getattr(registry, "get_disconnected", None)
+            if callable(getter):
+                disconnected = await getter(target_hash)
+        else:
+            lister = getattr(registry, "list_disconnected", None)
+            if callable(lister):
+                all_disconnected = await lister()
+                if len(all_disconnected) == 1:
+                    disconnected = next(iter(all_disconnected.values()))
+
+        if disconnected is None:
+            return None
+
+        reason = disconnected.last_disconnect_reason or ""
+        if reason in {"editor_shutdown", "manual_disconnect", "session_replaced"}:
+            return None
+
+        max_age = (
+            cls.DOMAIN_RELOAD_RECONNECT_WINDOW_SECONDS
+            if reason == "domain_reload"
+            else cls.RECONNECT_WINDOW_SECONDS
+        )
+        if disconnected.last_disconnected_at is not None:
+            age = (datetime.now(timezone.utc) - disconnected.last_disconnected_at).total_seconds()
+            if age > max_age:
+                return None
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait_budget
+        canonical_hash = disconnected.project_hash
+
+        while True:
+            try:
+                return await cls._resolve_session_id(unity_instance)
+            except NoUnitySessionError:
+                pass
+            except Exception:
+                return None
+
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return None
+
+            event = cls._reconnect_events.get(canonical_hash)
+            if event is None:
+                event = asyncio.Event()
+                cls._reconnect_events[canonical_hash] = event
+
+            try:
+                await asyncio.wait_for(event.wait(), timeout=min(remaining, 1.0))
+            except asyncio.TimeoutError:
+                continue
 
     @classmethod
     async def _evict_superseded_session(
@@ -1236,8 +1456,10 @@ class PluginHub(WebSocketEndpoint):
 
         session_id, session_count = await _try_once()
         if session_id is None and not target_hash and session_count > 1:
+            online = await cls.describe_online_instances()
+            labels = ", ".join(item["instance"] for item in online)
             raise RuntimeError(
-                "Multiple Unity instances are connected. "
+                f"Multiple Unity instances are connected ({labels}). "
                 "Call set_active_instance with Name@hash from mcpforunity://instances."
             )
 
@@ -1264,21 +1486,54 @@ class PluginHub(WebSocketEndpoint):
         try:
             session_id = await cls._resolve_session_id(unity_instance)
         except NoUnitySessionError as exc:
-            logger.debug(
-                "Unity session unavailable; automatic reconnect may be in progress: command=%s instance=%s",
-                command_type,
-                unity_instance or "default",
-            )
-            return classified_error_response(
-                code="no_unity_session",
-                category="session",
-                # _resolve_session_id includes the requested hash when one was
-                # given; fall back to the generic message otherwise.
-                error=str(exc) or "Unity session temporarily unavailable; automatic reconnect may be in progress",
-                retryable=True,
-                retry_after_ms=2000,
-                hint="retry",
-            )
+            recovered_session_id = None
+            if command_type not in cls._FAST_FAIL_COMMANDS:
+                recovered_session_id = await cls.wait_for_reconnect(unity_instance)
+            if recovered_session_id is not None:
+                session_id = recovered_session_id
+            else:
+                disconnected = await cls.get_disconnect_info(unity_instance)
+                online = await cls.describe_online_instances()
+                disconnect_reason = (
+                    disconnected.last_disconnect_reason if disconnected is not None else None
+                )
+                if disconnect_reason in {"editor_shutdown", "manual_disconnect"}:
+                    online_text = (
+                        f" Online instances: {', '.join(item['instance'] for item in online)}."
+                        if online
+                        else " No other Unity instances are currently connected."
+                    )
+                    return classified_error_response(
+                        code="unity_editor_closed",
+                        category="session",
+                        error=(
+                            f"Unity instance '{unity_instance or disconnected.project_name}' "
+                            f"disconnected ({disconnect_reason}) and is not reconnecting."
+                            f"{online_text}"
+                        ),
+                        retryable=False,
+                        hint="select_instance" if online else "manual_connect",
+                        data={
+                            "disconnect_reason": disconnect_reason,
+                            "online_instances": online,
+                        },
+                    )
+                logger.debug(
+                    "Unity session unavailable; automatic reconnect may be in progress: command=%s instance=%s",
+                    command_type,
+                    unity_instance or "default",
+                )
+                return classified_error_response(
+                    code="no_unity_session",
+                    category="session",
+                    # _resolve_session_id includes the requested hash when one was
+                    # given; fall back to the generic message otherwise.
+                    error=str(exc) or "Unity session temporarily unavailable; automatic reconnect may be in progress",
+                    retryable=True,
+                    retry_after_ms=2000,
+                    hint="retry",
+                    data={"online_instances": online} if online else None,
+                )
 
         scheduler = cls._scheduler
         if scheduler is None:

@@ -64,7 +64,7 @@ class InstanceWriteLockTests(unittest.IsolatedAsyncioTestCase):
             {"tool": "read_console", "params": {"action": "get"}},
         ]}))
 
-    async def test_middleware_rejects_other_session_and_executes_read_tools(self):
+    async def test_middleware_rejects_other_session_when_claimed_and_executes_read_tools(self):
         middleware = UnityInstanceMiddleware()
         contexts = []
         for client_id, name, arguments in (
@@ -92,10 +92,12 @@ class InstanceWriteLockTests(unittest.IsolatedAsyncioTestCase):
             return {"success": True}
 
         middleware._inject_unity_instance = inject
+        locks = InstanceWriteLocks()
+        await locks.claim("hash-a", "Project@hash-a", "client:client-a", "task-a", 300)
         async def resolve(instance):
             return "hash-b" if instance == "Other@hash-b" else "hash-a", instance or "Project@hash-a"
         with patch("services.state.instance_locks.resolve_lock_instance", side_effect=resolve), patch(
-            "services.state.instance_locks.get_instance_write_locks", return_value=InstanceWriteLocks(),
+            "services.state.instance_locks.get_instance_write_locks", return_value=locks,
         ):
             self.assertEqual((await middleware.on_call_tool(contexts[0], call_next))["success"], True)
             conflict = await middleware.on_call_tool(contexts[1], call_next)
@@ -103,6 +105,34 @@ class InstanceWriteLockTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await middleware.on_call_tool(contexts[2], call_next), {"success": True})
             self.assertEqual(await middleware.on_call_tool(contexts[3], call_next), {"success": True})
         self.assertEqual(executed, [contexts[0], contexts[2], contexts[3]])
+
+    async def test_implicit_hold_blocks_concurrent_writes_and_releases_on_exit(self):
+        locks = InstanceWriteLocks()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def first_writer():
+            async with locks.hold("hash-a", "Project@hash-a", "session-1"):
+                entered.set()
+                await release.wait()
+
+        task = asyncio.create_task(first_writer())
+        await entered.wait()
+
+        # Overlapping write from another session is rejected while in flight.
+        with self.assertRaises(InstanceBusyError):
+            async with locks.hold("hash-a", "Project@hash-a", "session-2"):
+                pass
+
+        release.set()
+        await task
+
+        # Once the implicit call finishes, the lock is immediately released so
+        # reconnected HTTP sessions / other chat tabs never self-lock for 5 minutes.
+        self.assertEqual(await locks.status("hash-a"), {})
+        async with locks.hold("hash-a", "Project@hash-a", "session-2"):
+            pass
+        self.assertEqual(await locks.status("hash-a"), {})
 
 
 class PluginRegistryHistoryTests(unittest.IsolatedAsyncioTestCase):

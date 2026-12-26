@@ -109,12 +109,22 @@ namespace MCPForUnity.Editor.Services.Transport
             return true;
         }
 
-        public async Task StopAsync(TransportMode? mode = null)
+        public async Task StopAsync(TransportMode? mode = null, string reason = null)
         {
             async Task StopClient(IMcpTransportClient client, TransportMode clientMode)
             {
                 if (client == null) return;
-                try { await client.StopAsync(); }
+                try
+                {
+                    if (!string.IsNullOrEmpty(reason) && client is WebSocketTransportClient wsClient)
+                    {
+                        await wsClient.StopWithReasonAsync(reason);
+                    }
+                    else
+                    {
+                        await client.StopAsync();
+                    }
+                }
                 catch (Exception ex) { McpLog.Warn($"Error while stopping transport {client.TransportName}: {ex.Message}"); }
                 finally { UpdateState(clientMode, TransportState.Disconnected(client.TransportName)); }
             }

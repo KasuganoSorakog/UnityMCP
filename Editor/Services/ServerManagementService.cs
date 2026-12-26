@@ -1,14 +1,18 @@
 using System;
-using System.IO;
-using System.Linq;
-using System.Net.Http;
 using System.Collections.Generic;
 using System.Globalization;
-using System.Security.Cryptography;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using MCPForUnity.Editor.Constants;
 using MCPForUnity.Editor.Helpers;
+using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using UnityEditor;
 using UnityEngine;
@@ -16,28 +20,35 @@ using UnityEngine;
 namespace MCPForUnity.Editor.Services
 {
     /// <summary>
-    /// Tri-state result of probing the running MCP HTTP server's version.
-    /// Only a clearly-read, clearly-different version is Mismatch; any probe
-    /// failure is Unknown, which callers must never treat as a reason to restart.
+    /// Tri-state compatibility enum preserved for existing callers.
+    /// Prefer <see cref="ServerProbeResult"/> / <see cref="ServerProbeStatus"/> for rich diagnostics.
     /// </summary>
     public enum ServerVersionCheck
     {
-        /// <summary>Server responded and its version matches this package.</summary>
         Compatible,
-        /// <summary>Server responded and its version is clearly different from this package.</summary>
         Mismatch,
-        /// <summary>Version could not be determined (timeout, non-2xx, unparsable, missing field, server still starting).</summary>
         Unknown
     }
 
     /// <summary>
-    /// Service for managing MCP server lifecycle
+    /// Manages the machine-wide shared Sora Unity MCP HTTP server lifecycle:
+    /// - Fast non-blocking HTTP /health flavor &amp; version probing (never confuses upstream CoplayDev or unrelated services).
+    /// - Machine-wide RunState JSON + authenticated loopback /admin/shutdown for clean cross-project auto-upgrades.
+    /// - Detached OS-level file-redirected server launch (no managed stdout/stderr pipes that deadlock on Unity Domain Reload).
+    /// - Thread-safe: all Unity main-thread-only values are cached at [InitializeOnLoad].
     /// </summary>
+    [InitializeOnLoad]
     public class ServerManagementService : IServerManagementService
     {
-        private static readonly HashSet<int> LoggedStopDiagnosticsPids = new HashSet<int>();
-        private static readonly List<System.Diagnostics.Process> HiddenServerProcesses = new List<System.Diagnostics.Process>();
-        private static readonly object HiddenServerLogLock = new object();
+        internal const string ExpectedServerFlavor = "sora-unity-mcp";
+        private const string LaunchMutexName = "Local\\SoraUnityMCP.LaunchLock";
+        private const int OfflineDepCheckTimeoutMs = 30000;
+        private const int OnlineDepInitTimeoutMs = 15 * 60 * 1000;
+        private const long MaxLaunchLogBytes = 1024 * 1024;
+        private static readonly string BundledWheelhouseRelativePath = Path.Combine("offline", "wheels");
+
+        private static readonly Regex LegacySoraDateVersionRegex = new(@"^\d{8}\.\d+", RegexOptions.Compiled);
+
         private static readonly string[] RequiredServerPythonModules =
         {
             "fastmcp",
@@ -48,28 +59,79 @@ namespace MCPForUnity.Editor.Services
             "httpx"
         };
 
-        private const int UvProbeTimeoutMs = 30000;
-        private const int ServerDependencyInstallTimeoutMs = 15 * 60 * 1000;
-        private static readonly string BundledWheelhouseRelativePath = Path.Combine("offline", "wheels");
+        private static readonly HttpClient LoopbackHealthHttpClient = new(new HttpClientHandler { UseProxy = false })
+        {
+            Timeout = TimeSpan.FromSeconds(2)
+        };
 
-        // 版本探测用共享 HttpClient（CheckRunningServerVersion）：避免每次 new 的套接字开销，
-        // 超时固定 3s。仅用于短小的 /plugin/diagnostics GET，无并发状态问题。
-        private static readonly HttpClient VersionCheckHttpClient = new HttpClient
+        private static readonly HttpClient HealthHttpClient = new()
+        {
+            Timeout = TimeSpan.FromSeconds(2)
+        };
+
+        private static readonly HttpClient AdminHttpClient = new(new HttpClientHandler { UseProxy = false })
         {
             Timeout = TimeSpan.FromSeconds(3)
         };
 
-        private static string GetProjectRootPath()
+        private static HttpClient GetHealthClient(string baseUrl) =>
+            HttpEndpointUtility.IsLoopbackUrl(baseUrl) ? LoopbackHealthHttpClient : HealthHttpClient;
+
+        private static string s_cachedUvxPath;
+
+        private sealed class SharedServerState
+        {
+            [JsonProperty("pid")] public int Pid { get; set; }
+            [JsonProperty("host")] public string Host { get; set; }
+            [JsonProperty("port")] public int Port { get; set; }
+            [JsonProperty("version")] public string Version { get; set; }
+            [JsonProperty("server_flavor")] public string ServerFlavor { get; set; }
+            [JsonProperty("protocol_version")] public int ProtocolVersion { get; set; }
+            [JsonProperty("token")] public string Token { get; set; }
+            [JsonProperty("server_dir")] public string ServerDir { get; set; }
+            [JsonProperty("started_utc")] public string StartedUtc { get; set; }
+        }
+
+        static ServerManagementService()
+        {
+            WarmupMainThreadCache();
+        }
+
+        internal static void WarmupMainThreadCache()
+        {
+            McpProjectSettings.WarmupMainThreadCache();
+            ServerDeploymentService.WarmupMainThreadCache();
+            _ = AssetPathUtility.GetPackageVersion();
+            RefreshCachedUvxPath();
+        }
+
+        internal static void RefreshCachedUvxPath()
         {
             try
             {
-                // Application.dataPath is ".../<Project>/Assets"
-                return Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
+                s_cachedUvxPath = MCPServiceLocator.Paths.GetUvxPath();
             }
             catch
             {
-                return Application.dataPath;
+                s_cachedUvxPath = PathResolverService.ResolveUvxFromSystem() ?? "uvx";
             }
+        }
+
+        private static bool IsWindows => RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+        private static bool IsOSX => RuntimeInformation.IsOSPlatform(OSPlatform.OSX);
+
+        private static string GetCachedWorkingDirectory()
+        {
+            return McpProjectSettings.CachedProjectRootPath;
+        }
+
+        private static string GetCachedUvxPath()
+        {
+            if (!string.IsNullOrWhiteSpace(s_cachedUvxPath))
+            {
+                return s_cachedUvxPath;
+            }
+            return PathResolverService.ResolveUvxFromSystem() ?? "uvx";
         }
 
         private static string QuoteIfNeeded(string s)
@@ -84,366 +146,92 @@ namespace MCPForUnity.Editor.Services
             return $"\"{s.Replace("\"", "\\\"")}\"";
         }
 
-        private static string NormalizeForMatch(string s)
+        private static string GetSharedStateFilePath(int port)
         {
-            if (string.IsNullOrEmpty(s)) return string.Empty;
-            var sb = new StringBuilder(s.Length);
-            foreach (char c in s)
-            {
-                if (char.IsWhiteSpace(c)) continue;
-                sb.Append(char.ToLowerInvariant(c));
-            }
-            return sb.ToString();
+            string dir = ServerDeploymentService.GetSharedRunStateDirectory();
+            return Path.Combine(dir, $"server_{port}.json");
         }
 
-        private static void ClearLocalServerPidTracking()
+        private static bool TryReadSharedServerState(int port, out SharedServerState state)
         {
-            if (!Uri.TryCreate(HttpEndpointUtility.GetBaseUrl(), UriKind.Absolute, out var uri)) return;
-            string pidFilePath = GetLocalHttpServerPidFilePath(uri.Port);
-            foreach (string key in new[] { EditorPrefKeys.LastLocalHttpServerPidFilePath, EditorPrefKeys.LastLocalHttpServerInstanceToken })
-            {
-                try { EditorPrefs.DeleteKey(ScopedHandshakeKey(pidFilePath, key)); } catch { }
-            }
+            state = null;
             try
             {
-                if (!McpConfigurationHelper.PathsEqual(
-                    EditorPrefs.GetString(EditorPrefKeys.LastLocalHttpServerPidFilePath, string.Empty), pidFilePath)) return;
-                EditorPrefs.DeleteKey(EditorPrefKeys.LastLocalHttpServerPid);
-                EditorPrefs.DeleteKey(EditorPrefKeys.LastLocalHttpServerPort);
-                EditorPrefs.DeleteKey(EditorPrefKeys.LastLocalHttpServerStartedUtc);
-                EditorPrefs.DeleteKey(EditorPrefKeys.LastLocalHttpServerPidArgsHash);
-                EditorPrefs.DeleteKey(EditorPrefKeys.LastLocalHttpServerPidFilePath);
-                EditorPrefs.DeleteKey(EditorPrefKeys.LastLocalHttpServerInstanceToken);
+                string path = GetSharedStateFilePath(port);
+                if (!File.Exists(path)) return false;
+                string json = File.ReadAllText(path);
+                state = JsonConvert.DeserializeObject<SharedServerState>(json);
+                return state != null;
+            }
+            catch
+            {
+                state = null;
+                return false;
+            }
+        }
+
+        private static void WriteSharedServerState(int port, SharedServerState state)
+        {
+            try
+            {
+                string path = GetSharedStateFilePath(port);
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                string tmp = path + ".tmp";
+                File.WriteAllText(tmp, JsonConvert.SerializeObject(state, Formatting.Indented), new UTF8Encoding(false));
+                if (File.Exists(path)) File.Delete(path);
+                File.Move(tmp, path);
             }
             catch { }
         }
 
-        private static string ScopedHandshakeKey(string pidFilePath, string baseKey)
+        private static void DeleteSharedServerState(int port)
         {
-            return baseKey + "." + ComputeShortHash(Path.GetFullPath(pidFilePath));
-        }
-
-        private static void StoreLocalHttpServerHandshake(string pidFilePath, string instanceToken)
-        {
-            if (string.IsNullOrEmpty(pidFilePath) || string.IsNullOrEmpty(instanceToken)) return;
             try
             {
-                EditorPrefs.SetString(ScopedHandshakeKey(pidFilePath, EditorPrefKeys.LastLocalHttpServerPidFilePath), pidFilePath);
-                EditorPrefs.SetString(ScopedHandshakeKey(pidFilePath, EditorPrefKeys.LastLocalHttpServerInstanceToken), instanceToken);
-                EditorPrefs.SetString(EditorPrefKeys.LastLocalHttpServerPidFilePath, pidFilePath);
-                EditorPrefs.SetString(EditorPrefKeys.LastLocalHttpServerInstanceToken, instanceToken);
+                string path = GetSharedStateFilePath(port);
+                if (File.Exists(path)) File.Delete(path);
             }
             catch { }
         }
 
-        private static bool TryGetLocalHttpServerHandshake(out string pidFilePath, out string instanceToken)
+        private static string GetSharedLaunchLogPath(int port)
         {
-            pidFilePath = null;
-            instanceToken = null;
+            string dir = ServerDeploymentService.GetSharedLogDirectory();
+            return Path.Combine(dir, $"server-launch-{port}.log");
+        }
+
+        private static void RotateLogIfOversized(string logPath)
+        {
             try
             {
-                if (!Uri.TryCreate(HttpEndpointUtility.GetBaseUrl(), UriKind.Absolute, out var uri)) return false;
-                string ownPidFile = GetLocalHttpServerPidFilePath(uri.Port);
-                pidFilePath = EditorPrefs.GetString(ScopedHandshakeKey(ownPidFile, EditorPrefKeys.LastLocalHttpServerPidFilePath), string.Empty);
-                instanceToken = EditorPrefs.GetString(ScopedHandshakeKey(ownPidFile, EditorPrefKeys.LastLocalHttpServerInstanceToken), string.Empty);
-                if (string.IsNullOrEmpty(pidFilePath) || string.IsNullOrEmpty(instanceToken))
-                {
-                    pidFilePath = EditorPrefs.GetString(EditorPrefKeys.LastLocalHttpServerPidFilePath, string.Empty);
-                    instanceToken = EditorPrefs.GetString(EditorPrefKeys.LastLocalHttpServerInstanceToken, string.Empty);
-                }
-                if (string.IsNullOrEmpty(instanceToken) || !McpConfigurationHelper.PathsEqual(pidFilePath, ownPidFile))
-                {
-                    pidFilePath = null;
-                    instanceToken = null;
-                    return false;
-                }
-                return true;
-            }
-            catch
-            {
-                pidFilePath = null;
-                instanceToken = null;
-                return false;
-            }
-        }
-
-        private static string GetLocalHttpServerPidDirectory()
-        {
-            // Keep it project-scoped and out of version control.
-            return Path.Combine(GetProjectRootPath(), "Library", "MCPForUnity", "RunState");
-        }
-
-        private static string GetLocalHttpServerPidFilePath(int port)
-        {
-            string dir = GetLocalHttpServerPidDirectory();
-            Directory.CreateDirectory(dir);
-            return Path.Combine(dir, $"mcp_http_{port}.pid");
-        }
-
-        private static bool TryReadPidFromPidFile(string pidFilePath, out int pid)
-        {
-            pid = 0;
-            try
-            {
-                if (string.IsNullOrEmpty(pidFilePath) || !File.Exists(pidFilePath))
-                {
-                    return false;
-                }
-
-                string text = File.ReadAllText(pidFilePath).Trim();
-                if (int.TryParse(text, out pid))
-                {
-                    return pid > 0;
-                }
-
-                // Best-effort: tolerate accidental extra whitespace/newlines.
-                var firstLine = text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
-                if (int.TryParse(firstLine, out pid))
-                {
-                    return pid > 0;
-                }
-
-                pid = 0;
-                return false;
-            }
-            catch
-            {
-                pid = 0;
-                return false;
-            }
-        }
-
-        private bool TryGetProcessCommandLine(int pid, out string commandLine)
-        {
-            commandLine = null;
-            if (pid <= 0) return false;
-            try
-            {
-                bool ok;
-                if (Application.platform == RuntimePlatform.WindowsEditor)
-                {
-                    string ps = "(Get-CimInstance Win32_Process -Filter 'ProcessId=" + pid + "').CommandLine";
-                    ok = ExecPath.TryRun("powershell", $"-NoProfile -Command \"{ps}\"", Application.dataPath, out commandLine, out _, 5000);
-                }
-                else
-                {
-                    string psPath = File.Exists("/bin/ps") ? "/bin/ps" : "ps";
-                    ok = ExecPath.TryRun(psPath, $"-p {pid} -ww -o args=", Application.dataPath, out commandLine, out _, 5000);
-                }
-                commandLine = commandLine?.Trim();
-                return ok && !string.IsNullOrEmpty(commandLine);
-            }
-            catch
-            {
-                commandLine = null;
-                return false;
-            }
-        }
-
-        private bool TryProcessCommandLineContainsInstanceToken(int pid, string instanceToken, out bool containsToken)
-        {
-            containsToken = false;
-            if (string.IsNullOrEmpty(instanceToken) || !TryGetProcessCommandLine(pid, out string commandLine)) return false;
-            containsToken = commandLine.IndexOf(instanceToken, StringComparison.OrdinalIgnoreCase) >= 0;
-            return true;
-        }
-
-        private static IEnumerable<string> SplitCommandLineArguments(string commandLine)
-        {
-            var argument = new StringBuilder();
-            bool quoted = false;
-            int backslashes = 0;
-            foreach (char c in commandLine ?? string.Empty)
-            {
-                if (c == '\\') { backslashes++; continue; }
-                if (c == '"')
-                {
-                    argument.Append('\\', backslashes / 2);
-                    if (backslashes % 2 == 0) quoted = !quoted;
-                    else argument.Append('"');
-                    backslashes = 0;
-                    continue;
-                }
-                argument.Append('\\', backslashes);
-                backslashes = 0;
-                if (char.IsWhiteSpace(c) && !quoted)
-                {
-                    if (argument.Length == 0) continue;
-                    yield return argument.ToString();
-                    argument.Clear();
-                }
-                else argument.Append(c);
-            }
-            argument.Append('\\', backslashes);
-            if (argument.Length > 0) yield return argument.ToString();
-        }
-
-        internal static bool CommandLineReferencesPidFile(string commandLine, string pidFilePath)
-        {
-            if (string.IsNullOrEmpty(commandLine) || string.IsNullOrEmpty(pidFilePath)) return false;
-            var arguments = SplitCommandLineArguments(commandLine).ToList();
-            for (int i = 0; i < arguments.Count; i++)
-            {
-                string value = null;
-                if (arguments[i] == "--pidfile" && i + 1 < arguments.Count) value = arguments[i + 1];
-                else if (arguments[i].StartsWith("--pidfile=", StringComparison.OrdinalIgnoreCase))
-                    value = arguments[i].Substring("--pidfile=".Length);
-                if (string.IsNullOrEmpty(value)) continue;
-                try
-                {
-                    if (McpConfigurationHelper.PathsEqual(Path.GetFullPath(value), Path.GetFullPath(pidFilePath))) return true;
-                }
-                catch { }
-            }
-            return false;
-        }
-
-        private bool TryGetOwnedLiveServerProcess(int port, out int pid, out string pidFilePath)
-        {
-            pid = 0;
-            pidFilePath = GetLocalHttpServerPidFilePath(port);
-            var listeners = GetListeningProcessIdsForPort(port);
-            TryGetLocalHttpServerHandshake(out string handshakePath, out string instanceToken);
-            var candidates = new List<int>();
-            if (TryReadPidFromPidFile(pidFilePath, out int recordedPid) && listeners.Contains(recordedPid)) candidates.Add(recordedPid);
-            candidates.AddRange(listeners.Where(candidate => !candidates.Contains(candidate)));
-            foreach (int candidate in candidates)
-            {
-                if (candidate <= 0 || candidate == GetCurrentProcessIdSafe()) continue;
-                bool pidFileProof = TryGetProcessCommandLine(candidate, out string commandLine)
-                    && CommandLineReferencesPidFile(commandLine, pidFilePath);
-                bool tokenProof = McpConfigurationHelper.PathsEqual(handshakePath, pidFilePath)
-                    && TryProcessCommandLineContainsInstanceToken(candidate, instanceToken, out bool tokenMatches)
-                    && tokenMatches;
-                if (!pidFileProof && !tokenProof) continue;
-                if (!TryReadPidFromPidFile(pidFilePath, out int currentPid) || currentPid != candidate)
-                    File.WriteAllText(pidFilePath, candidate.ToString());
-                pid = candidate;
-                return true;
-            }
-            return false;
-        }
-
-        private static void StoreLocalServerPidTracking(int pid, int port, string argsHash = null)
-        {
-            try { EditorPrefs.SetInt(EditorPrefKeys.LastLocalHttpServerPid, pid); } catch { }
-            try { EditorPrefs.SetInt(EditorPrefKeys.LastLocalHttpServerPort, port); } catch { }
-            try { EditorPrefs.SetString(EditorPrefKeys.LastLocalHttpServerStartedUtc, DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture)); } catch { }
-            try
-            {
-                if (!string.IsNullOrEmpty(argsHash))
-                {
-                    EditorPrefs.SetString(EditorPrefKeys.LastLocalHttpServerPidArgsHash, argsHash);
-                }
-                else
-                {
-                    EditorPrefs.DeleteKey(EditorPrefKeys.LastLocalHttpServerPidArgsHash);
-                }
+                if (!File.Exists(logPath)) return;
+                var info = new FileInfo(logPath);
+                if (info.Length < MaxLaunchLogBytes) return;
+                string backup = logPath + ".1";
+                if (File.Exists(backup)) File.Delete(backup);
+                File.Move(logPath, backup);
             }
             catch { }
         }
 
-        private static string ComputeShortHash(string input)
-        {
-            if (string.IsNullOrEmpty(input)) return string.Empty;
-            try
-            {
-                using var sha = SHA256.Create();
-                byte[] bytes = Encoding.UTF8.GetBytes(input);
-                byte[] hash = sha.ComputeHash(bytes);
-                // 8 bytes => 16 hex chars is plenty as a stable fingerprint for our purposes.
-                var sb = new StringBuilder(16);
-                for (int i = 0; i < 8 && i < hash.Length; i++)
-                {
-                    sb.Append(hash[i].ToString("x2"));
-                }
-                return sb.ToString();
-            }
-            catch
-            {
-                return string.Empty;
-            }
-        }
-
-        private static bool TryGetStoredLocalServerPid(int expectedPort, out int pid)
-        {
-            pid = 0;
-            try
-            {
-                int storedPid = EditorPrefs.GetInt(EditorPrefKeys.LastLocalHttpServerPid, 0);
-                int storedPort = EditorPrefs.GetInt(EditorPrefKeys.LastLocalHttpServerPort, 0);
-                string storedUtc = EditorPrefs.GetString(EditorPrefKeys.LastLocalHttpServerStartedUtc, string.Empty);
-
-                if (storedPid <= 0 || storedPort != expectedPort)
-                {
-                    return false;
-                }
-
-                // Only trust the stored PID for a short window to avoid PID reuse issues.
-                // (We still verify the PID is listening on the expected port before killing.)
-                if (!string.IsNullOrEmpty(storedUtc)
-                    && DateTime.TryParse(storedUtc, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var startedAt))
-                {
-                    if ((DateTime.UtcNow - startedAt) > TimeSpan.FromHours(6))
-                    {
-                        return false;
-                    }
-                }
-
-                pid = storedPid;
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
-        /// <summary>
-        /// Clear the local uvx cache for the MCP server package
-        /// </summary>
-        /// <returns>True if successful, false otherwise</returns>
         public bool ClearUvxCache()
         {
             try
             {
-                string uvxPath = MCPServiceLocator.Paths.GetUvxPath();
+                string uvxPath = GetCachedUvxPath();
                 string uvCommand = BuildUvPathFromUvx(uvxPath);
+                string args = "cache clean mcp-for-unity";
 
-                // Get the package name
-                string packageName = "mcp-for-unity";
-
-                // Run uvx cache clean command
-                string args = $"cache clean {packageName}";
-
-                bool success;
-                string stdout;
-                string stderr;
-
-                success = ExecuteUvCommand(uvCommand, args, out stdout, out stderr);
-
-                if (success)
+                if (ExecuteUvCommand(uvCommand, args, OfflineDepCheckTimeoutMs, out string stdout, out string stderr))
                 {
                     McpLog.Debug($"uv cache cleared successfully: {stdout}");
                     return true;
                 }
+
                 string combinedOutput = string.Join(
                     Environment.NewLine,
                     new[] { stderr, stdout }.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()));
-
-                string lockHint = (!string.IsNullOrEmpty(combinedOutput) &&
-                                   combinedOutput.IndexOf("currently in-use", StringComparison.OrdinalIgnoreCase) >= 0)
-                    ? "Another uv process may be holding the cache lock; wait a moment and try again or clear with '--force' from a terminal."
-                    : string.Empty;
-
-                if (string.IsNullOrEmpty(combinedOutput))
-                {
-                    combinedOutput = "Command failed with no output. Ensure uv is installed, on PATH, or set an override in Advanced Settings.";
-                }
-
-                McpLog.Error(
-                    $"Failed to clear uv cache using '{uvCommand} {args}'. " +
-                    $"Details: {combinedOutput}{(string.IsNullOrEmpty(lockHint) ? string.Empty : " Hint: " + lockHint)}");
+                McpLog.Error($"Failed to clear uv cache using '{uvCommand} {args}'. Details: {combinedOutput}");
                 return false;
             }
             catch (Exception ex)
@@ -456,162 +244,397 @@ namespace MCPForUnity.Editor.Services
         private bool ExecuteUvCommand(
             string uvCommand,
             string args,
+            int timeoutMs,
             out string stdout,
             out string stderr,
-            int timeoutMs = UvProbeTimeoutMs)
+            string workingDirectoryOverride = null)
         {
             stdout = null;
             stderr = null;
 
-            string uvxPath = MCPServiceLocator.Paths.GetUvxPath();
-            string uvPath = BuildUvPathFromUvx(uvxPath);
-
-            if (!string.Equals(uvCommand, uvPath, StringComparison.OrdinalIgnoreCase))
-            {
-                return ExecPath.TryRun(uvCommand, args, Application.dataPath, out stdout, out stderr, timeoutMs);
-            }
-
-            string command = $"{uvPath} {args}";
+            string workingDir = !string.IsNullOrWhiteSpace(workingDirectoryOverride) && Directory.Exists(workingDirectoryOverride)
+                ? workingDirectoryOverride
+                : GetCachedWorkingDirectory();
             string extraPathPrepend = GetPlatformSpecificPathPrepend();
 
-            if (Application.platform == RuntimePlatform.WindowsEditor)
+            // Set UV_LINK_MODE=copy via environment inside ExecPath / process wrapper to avoid
+            // cross-drive hardlink warnings on Windows.
+            if (IsWindows)
             {
-                return ExecPath.TryRun("cmd.exe", $"/c {command}", Application.dataPath, out stdout, out stderr, timeoutMs, extraPathPrepend);
+                string command = $"set UV_LINK_MODE=copy && {QuoteIfNeeded(uvCommand)} {args}";
+                return ExecPath.TryRun("cmd.exe", $"/c \"{command}\"", workingDir, out stdout, out stderr, timeoutMs, extraPathPrepend);
             }
 
             string shell = File.Exists("/bin/bash") ? "/bin/bash" : "/bin/sh";
-
             if (!string.IsNullOrEmpty(shell) && File.Exists(shell))
             {
+                string command = $"UV_LINK_MODE=copy {QuoteIfNeeded(uvCommand)} {args}";
                 string escaped = command.Replace("\"", "\\\"");
-                return ExecPath.TryRun(shell, $"-lc \"{escaped}\"", Application.dataPath, out stdout, out stderr, timeoutMs, extraPathPrepend);
+                return ExecPath.TryRun(shell, $"-lc \"{escaped}\"", workingDir, out stdout, out stderr, timeoutMs, extraPathPrepend);
             }
 
-            return ExecPath.TryRun(uvPath, args, Application.dataPath, out stdout, out stderr, timeoutMs, extraPathPrepend);
+            return ExecPath.TryRun(uvCommand, args, workingDir, out stdout, out stderr, timeoutMs, extraPathPrepend);
         }
 
         private static string BuildUvPathFromUvx(string uvxPath)
         {
-            if (string.IsNullOrWhiteSpace(uvxPath))
-            {
-                return uvxPath;
-            }
-
+            if (string.IsNullOrWhiteSpace(uvxPath)) return uvxPath;
             string directory = Path.GetDirectoryName(uvxPath);
             string extension = Path.GetExtension(uvxPath);
             string uvFileName = "uv" + extension;
-
-            return string.IsNullOrEmpty(directory)
-                ? uvFileName
-                : Path.Combine(directory, uvFileName);
+            return string.IsNullOrEmpty(directory) ? uvFileName : Path.Combine(directory, uvFileName);
         }
 
-        private string GetPlatformSpecificPathPrepend()
+        private static string GetPlatformSpecificPathPrepend()
         {
-            if (Application.platform == RuntimePlatform.OSXEditor)
+            if (IsOSX)
             {
                 return string.Join(Path.PathSeparator.ToString(), new[]
                 {
-                    "/opt/homebrew/bin",
-                    "/usr/local/bin",
-                    "/usr/bin",
-                    "/bin"
+                    "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"
                 });
             }
 
-            if (Application.platform == RuntimePlatform.LinuxEditor)
+            if (!IsWindows)
             {
                 return string.Join(Path.PathSeparator.ToString(), new[]
                 {
-                    "/usr/local/bin",
-                    "/usr/bin",
-                    "/bin"
+                    "/usr/local/bin", "/usr/bin", "/bin"
                 });
             }
 
-            if (Application.platform == RuntimePlatform.WindowsEditor)
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            return string.Join(Path.PathSeparator.ToString(), new[]
             {
-                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-                string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                !string.IsNullOrEmpty(userProfile) ? Path.Combine(userProfile, ".local", "bin") : null,
+                !string.IsNullOrEmpty(localAppData) ? Path.Combine(localAppData, "Programs", "uv") : null,
+                !string.IsNullOrEmpty(programFiles) ? Path.Combine(programFiles, "uv") : null
+            }.Where(p => !string.IsNullOrEmpty(p)).ToArray());
+        }
 
-                return string.Join(Path.PathSeparator.ToString(), new[]
+        // ------------------------------------------------------------------
+        // Fast HTTP /health probing (flavor + version + PID)
+        // ------------------------------------------------------------------
+        public ServerProbeResult ProbeServerHealth()
+        {
+            try
+            {
+                return Task.Run(ProbeServerHealthAsync).GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                return new ServerProbeResult
                 {
-                    !string.IsNullOrEmpty(localAppData) ? Path.Combine(localAppData, "Programs", "uv") : null,
-                    !string.IsNullOrEmpty(programFiles) ? Path.Combine(programFiles, "uv") : null
-                }.Where(p => !string.IsNullOrEmpty(p)).ToArray());
+                    Status = ServerProbeStatus.Unknown,
+                    Details = ex.Message
+                };
+            }
+        }
+
+        public async Task<ServerProbeResult> ProbeServerHealthAsync()
+        {
+            string baseUrl = HttpEndpointUtility.GetLoopbackProbeBaseUrl();
+            if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out _))
+            {
+                return new ServerProbeResult
+                {
+                    Status = ServerProbeStatus.NotRunning,
+                    Details = $"无效的 HTTP 地址: {baseUrl}"
+                };
             }
 
-            return null;
-        }
-
-        public bool StartLocalHttpServer()
-        {
-            return StartLocalHttpServerInternal(quiet: false);
-        }
-
-        public bool StartLocalHttpServerQuiet()
-        {
-            return StartLocalHttpServerInternal(quiet: true);
-        }
-
-        /// <summary>
-        /// Start the local HTTP server in a separate terminal window or hidden process.
-        /// </summary>
-        private bool StartLocalHttpServerInternal(bool quiet)
-        {
-            // Central-server mode: if a compatible local MCP server is already running,
-            // reuse it before touching the shared runtime. This prevents a second Unity
-            // project from overwriting the runtime while the first server process is active.
-            if (IsLocalHttpServerRunning())
+            try
             {
-                // 三态判定：只有"明确读到版本且不一致 + 本进程是本项目启动的"才允许停杀重启。
-                // Unknown（探针失败/未就绪）或 Mismatch 但属其他项目启动时一律复用，
-                // 避免误杀健康但忙碌的服务端，或多项目滚动升级期互相停杀拉锯。
-                var versionCheck = CheckRunningServerVersion();
-                if (versionCheck == ServerVersionCheck.Compatible)
+                var client = GetHealthClient(baseUrl);
+                using var response = await client.GetAsync($"{baseUrl}/health").ConfigureAwait(false);
+                string body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+
+                if (!response.IsSuccessStatusCode)
                 {
-                    McpLog.Info("中心 MCP HTTP Server 已运行，复用现有 Server。");
-                    return true;
+                    return new ServerProbeResult
+                    {
+                        Status = ServerProbeStatus.ForeignServer,
+                        Details = $"端口上存在非 Sora Unity MCP 服务（GET /health 返回 HTTP {(int)response.StatusCode}）"
+                    };
                 }
 
-                if (versionCheck == ServerVersionCheck.Mismatch
-                    && IsRunningServerOwnedByThisProject())
+                JObject payload;
+                try
                 {
-                    // 运行中的 Server 由本项目启动且版本明确过旧（包已升级但旧进程仍占用端口）：
-                    // 停掉旧进程，继续走下方正常启动流程以加载新部署的服务端代码。
-                    McpLog.Warn("中心 MCP HTTP Server 版本过旧，重启加载新服务端代码。");
-                    StopLocalHttpServerInternal(quiet: true, allowNonLocalUrl: true);
+                    payload = JObject.Parse(body);
+                }
+                catch
+                {
+                    return new ServerProbeResult
+                    {
+                        Status = ServerProbeStatus.ForeignServer,
+                        Details = "端口上运行着非 Sora Unity MCP 的 HTTP 服务（/health 非 JSON 响应）"
+                    };
+                }
+
+                string flavor = payload["server_flavor"]?.ToString();
+                string version = payload["version"]?.ToString();
+                int? pid = payload["pid"]?.Value<int?>();
+                int protocolVersion = payload["protocol_version"]?.Value<int?>() ?? 0;
+
+                if (string.Equals(flavor, ExpectedServerFlavor, StringComparison.OrdinalIgnoreCase))
+                {
+                    return ClassifySoraVersion(version, flavor, pid, protocolVersion);
+                }
+
+                // Backward-compatibility probe for older Sora UnityMCP servers (e.g. 20260921.x / 20261028.0.0)
+                // that did not yet emit server_flavor in /health, vs upstream CoplayDev (returns 404 on /plugin/diagnostics).
+                try
+                {
+                    using var diagResp = await client.GetAsync($"{baseUrl}/plugin/diagnostics").ConfigureAwait(false);
+                    if (diagResp.IsSuccessStatusCode)
+                    {
+                        string diagBody = await diagResp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                        var diagJson = JObject.Parse(diagBody);
+                        string diagVersion = diagJson["server"]?["version"]?.ToString();
+                        if (!string.IsNullOrEmpty(diagVersion) && LegacySoraDateVersionRegex.IsMatch(diagVersion))
+                        {
+                            return ClassifySoraVersion(diagVersion, "sora-unity-mcp-legacy", pid, 1);
+                        }
+                    }
+                }
+                catch
+                {
+                    // Fall through to ForeignServer classification.
+                }
+
+                string foreignDesc = !string.IsNullOrEmpty(version)
+                    ? $"端口被其他服务占用（检测到非 Sora Unity MCP 服务，version={version}，可能是上游 CoplayDev unity-mcp）"
+                    : "端口被其他非 Sora Unity MCP 服务占用";
+                return new ServerProbeResult
+                {
+                    Status = ServerProbeStatus.ForeignServer,
+                    ServerFlavor = flavor ?? "foreign",
+                    ServerVersion = version,
+                    ServerPid = pid,
+                    Details = foreignDesc
+                };
+            }
+            catch (TaskCanceledException)
+            {
+                return new ServerProbeResult
+                {
+                    Status = ServerProbeStatus.Unknown,
+                    Details = "健康探测超时（Server 可能正在启动或高负载）"
+                };
+            }
+            catch (HttpRequestException)
+            {
+                return new ServerProbeResult
+                {
+                    Status = ServerProbeStatus.NotRunning,
+                    Details = "中心 Server 未运行"
+                };
+            }
+            catch (Exception ex)
+            {
+                return new ServerProbeResult
+                {
+                    Status = ServerProbeStatus.Unknown,
+                    Details = ex.Message
+                };
+            }
+        }
+
+        private static ServerProbeResult ClassifySoraVersion(string serverVersion, string flavor, int? pid, int protocolVersion)
+        {
+            string packageVersion = AssetPathUtility.GetPackageVersion();
+            if (string.IsNullOrEmpty(serverVersion) || string.IsNullOrEmpty(packageVersion) || packageVersion == "unknown")
+            {
+                return new ServerProbeResult
+                {
+                    Status = ServerProbeStatus.Compatible,
+                    ServerFlavor = flavor,
+                    ServerVersion = serverVersion,
+                    ServerPid = pid,
+                    ProtocolVersion = protocolVersion,
+                    Details = $"Sora Unity MCP Server 运行中（{serverVersion ?? "unknown"}）"
+                };
+            }
+
+            // Older legacy Sora servers without protocol v2 should be upgraded even if the semver string matches.
+            if (protocolVersion < 2 && string.Equals(
+                ServerDeploymentService.StripVersionSuffix(serverVersion),
+                ServerDeploymentService.StripVersionSuffix(packageVersion),
+                StringComparison.OrdinalIgnoreCase))
+            {
+                return new ServerProbeResult
+                {
+                    Status = ServerProbeStatus.ServerOlder,
+                    ServerFlavor = flavor,
+                    ServerVersion = serverVersion,
+                    ServerPid = pid,
+                    ProtocolVersion = protocolVersion,
+                    Details = $"运行中的中心 Server 为旧协议版本（v{serverVersion}, protocol={protocolVersion}），可自动升级到 v{packageVersion}"
+                };
+            }
+
+            int cmp = ServerDeploymentService.CompareVersions(serverVersion, packageVersion);
+            if (cmp == 0)
+            {
+                return new ServerProbeResult
+                {
+                    Status = ServerProbeStatus.Compatible,
+                    ServerFlavor = flavor,
+                    ServerVersion = serverVersion,
+                    ServerPid = pid,
+                    ProtocolVersion = protocolVersion,
+                    Details = $"Sora Unity MCP Server v{serverVersion} 运行正常"
+                };
+            }
+
+            if (cmp > 0)
+            {
+                return new ServerProbeResult
+                {
+                    Status = ServerProbeStatus.ServerNewer,
+                    ServerFlavor = flavor,
+                    ServerVersion = serverVersion,
+                    ServerPid = pid,
+                    ProtocolVersion = protocolVersion,
+                    Details = $"共享中心 Server 版本较新（运行中 v{serverVersion}，当前包 v{packageVersion}），复用新版不降级"
+                };
+            }
+
+            return new ServerProbeResult
+            {
+                Status = ServerProbeStatus.ServerOlder,
+                ServerFlavor = flavor,
+                ServerVersion = serverVersion,
+                ServerPid = pid,
+                ProtocolVersion = protocolVersion,
+                Details = $"中心 Server 版本过旧（运行中 v{serverVersion}，当前包 v{packageVersion}），需升级重启"
+            };
+        }
+
+        public bool IsLocalHttpServerRunning()
+        {
+            try
+            {
+                string httpUrl = HttpEndpointUtility.GetBaseUrl();
+                if (!IsLocalUrl(httpUrl)) return false;
+                var probe = ProbeServerHealth();
+                return probe.IsSoraServerRunning;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public ServerVersionCheck CheckRunningServerVersion()
+        {
+            var probe = ProbeServerHealth();
+            return probe.Status switch
+            {
+                ServerProbeStatus.Compatible => ServerVersionCheck.Compatible,
+                ServerProbeStatus.ServerNewer => ServerVersionCheck.Compatible,
+                ServerProbeStatus.ServerOlder => ServerVersionCheck.Mismatch,
+                _ => ServerVersionCheck.Unknown
+            };
+        }
+
+        public bool IsRunningServerOwnedByThisProject()
+        {
+            // In shared machine-wide runtime mode, any Sora Unity MCP server whose version is
+            // strictly older than this package can be cleanly upgraded via authenticated shutdown.
+            var probe = ProbeServerHealth();
+            return probe.IsSoraServerRunning;
+        }
+
+        // ------------------------------------------------------------------
+        // Start / Auto-Upgrade / Stop
+        // ------------------------------------------------------------------
+        public bool StartLocalHttpServer() => StartLocalHttpServerInternal(quiet: false);
+
+        public bool StartLocalHttpServerQuiet() => StartLocalHttpServerInternal(quiet: true);
+
+        private bool StartLocalHttpServerInternal(bool quiet)
+        {
+            Mutex mutex = null;
+            bool lockTaken = false;
+            try
+            {
+                try
+                {
+                    mutex = new Mutex(false, LaunchMutexName);
+                    try { lockTaken = mutex.WaitOne(TimeSpan.FromSeconds(30)); }
+                    catch (AbandonedMutexException) { lockTaken = true; }
+                }
+                catch { lockTaken = false; }
+
+                return StartLocalHttpServerLocked(quiet);
+            }
+            finally
+            {
+                if (lockTaken && mutex != null)
+                {
+                    try { mutex.ReleaseMutex(); } catch { }
+                }
+                mutex?.Dispose();
+            }
+        }
+
+        private bool StartLocalHttpServerLocked(bool quiet)
+        {
+            var probe = ProbeServerHealth();
+            if (probe.Status == ServerProbeStatus.Compatible)
+            {
+                McpLog.Info($"共享中心 MCP Server 已运行（v{probe.ServerVersion}），直接复用。");
+                return true;
+            }
+
+            if (probe.Status == ServerProbeStatus.ServerNewer)
+            {
+                McpLog.Info(probe.Details);
+                return true;
+            }
+
+            if (probe.Status == ServerProbeStatus.ForeignServer)
+            {
+                string httpUrl = HttpEndpointUtility.GetBaseUrl();
+                string msg =
+                    $"{probe.Details}。\n\n" +
+                    $"当前地址：{httpUrl}\n" +
+                    "Sora Unity MCP 不会终止或冒连其他服务。请在 Unity MCP 面板将 HTTP 地址修改为空闲端口（推荐默认 http://127.0.0.1:18080），或先停止占用该端口的进程。";
+                if (!quiet)
+                {
+                    EditorUtility.DisplayDialog("端口被其他服务占用", msg, "确定");
                 }
                 else
                 {
-                    if (versionCheck == ServerVersionCheck.Mismatch)
-                    {
-                        McpLog.Warn("中心 MCP HTTP Server 由其他项目启动且版本不一致，保留现有 Server（服务端会继续服务并自报版本偏斜）；如需统一请从启动它的项目升级或手动重启。");
-                    }
-                    else
-                    {
-                        McpLog.Debug("中心 MCP HTTP Server 版本探测失败或尚未就绪，复用现有 Server。");
-                    }
+                    McpLog.Warn(msg);
+                }
+                return false;
+            }
+
+            if (probe.Status == ServerProbeStatus.ServerOlder)
+            {
+                McpLog.Warn($"检测到旧版中心 Server（v{probe.ServerVersion}），正在自动平滑升级到 v{AssetPathUtility.GetPackageVersion()}...");
+                if (!StopLocalHttpServerInternal(quiet: true, allowNonLocalUrl: true))
+                {
+                    McpLog.Warn("未能停止旧版中心 Server，本次暂继续复用现有 Server；如需立即升级请手动停止占用进程后重启。");
                     return true;
                 }
             }
 
-            /// Clean stale Python build artifacts when using a local dev server path
-            AssetPathUtility.CleanLocalServerBuildArtifacts();
-
             if (!TryGetLocalHttpServerCommandParts(
-                    out var fileName,
-                    out var arguments,
-                    out var displayCommand,
-                    out var serverDirectory,
-                    out var error))
+                    out string fileName,
+                    out string arguments,
+                    out string displayCommand,
+                    out string serverDirectory,
+                    out string error))
             {
                 if (!quiet)
                 {
-                    EditorUtility.DisplayDialog(
-                        "无法启动中心 MCP Server",
-                        error ?? "当前配置无法生成 Server 启动命令。",
-                        "确定");
+                    EditorUtility.DisplayDialog("无法启动中心 MCP Server", error ?? "当前配置无法生成 Server 启动命令。", "确定");
                 }
                 else
                 {
@@ -620,11 +643,12 @@ namespace MCPForUnity.Editor.Services
                 return false;
             }
 
-            if (!TryEnsureServerDependencies(
-                    fileName,
-                    serverDirectory,
-                    allowOnlineInitialize: !quiet,
-                    out error))
+            AssetPathUtility.CleanLocalServerBuildArtifacts();
+
+            // Always allow online initialization when .venv is missing (so first-time users get
+            // zero-click setup even during automatic startup).
+            bool venvMissing = !Directory.Exists(Path.Combine(serverDirectory, ".venv"));
+            if (!TryEnsureServerDependencies(fileName, serverDirectory, allowOnlineInitialize: !quiet || venvMissing, out error))
             {
                 if (!quiet)
                 {
@@ -637,299 +661,95 @@ namespace MCPForUnity.Editor.Services
                 return false;
             }
 
-            // If the port is occupied by a non-MCP process, don't start and explain why.
-            try
+            string baseUrl = HttpEndpointUtility.GetBaseUrl();
+            if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri) || uri.Port <= 0)
             {
-                string httpUrl = HttpEndpointUtility.GetBaseUrl();
-                if (Uri.TryCreate(httpUrl, UriKind.Absolute, out var uri) && uri.Port > 0)
+                McpLog.Warn($"无效的 HTTP 地址: {baseUrl}");
+                return false;
+            }
+
+            int port = uri.Port;
+            var remaining = GetListeningProcessIdsForPort(port);
+            if (remaining.Count > 0)
+            {
+                // Re-probe once in case a sibling Unity editor finished starting Sora Server while we prepared deps.
+                var secondProbe = ProbeServerHealth();
+                if (secondProbe.Status == ServerProbeStatus.Compatible || secondProbe.Status == ServerProbeStatus.ServerNewer)
                 {
-                    var remaining = GetListeningProcessIdsForPort(uri.Port);
-                    if (remaining.Count > 0)
-                    {
-                        string message =
-                            $"无法启动中心 MCP Server，因为端口 {uri.Port} 已被以下 PID 占用：" +
-                            $"{string.Join(", ", remaining)}\n\n" +
-                            "MCP For Unity 不会终止无关进程。请先停止占用端口的进程，或修改 HTTP URL。";
-                        if (!quiet)
-                        {
-                            EditorUtility.DisplayDialog("端口已被占用", message, "确定");
-                        }
-                        else
-                        {
-                            McpLog.Warn(message);
-                        }
-                        return false;
-                    }
+                    McpLog.Info($"共享中心 MCP Server 已就绪（v{secondProbe.ServerVersion}），直接复用。");
+                    return true;
                 }
-            }
-            catch { }
 
-            // Create a per-launch token + pidfile path so Stop can be deterministic without relying on port/PID heuristics.
-            string baseUrlForPid = HttpEndpointUtility.GetBaseUrl();
-            Uri.TryCreate(baseUrlForPid, UriKind.Absolute, out var uriForPid);
-            int portForPid = uriForPid?.Port ?? 0;
+                string message =
+                    $"无法启动中心 MCP Server，端口 {port} 已被以下 PID 占用：{string.Join(", ", remaining)}\n\n" +
+                    "请先停止占用端口的进程，或在 Unity MCP 面板修改 HTTP URL。";
+                if (!quiet)
+                {
+                    EditorUtility.DisplayDialog("端口已被占用", message, "确定");
+                }
+                else
+                {
+                    McpLog.Warn(message);
+                }
+                return false;
+            }
+
             string instanceToken = Guid.NewGuid().ToString("N");
-            string pidFilePath = portForPid > 0 ? GetLocalHttpServerPidFilePath(portForPid) : null;
-
-            string launchCommand = displayCommand;
-            if (!string.IsNullOrEmpty(pidFilePath))
-            {
-                launchCommand = $"{displayCommand} --pidfile {QuoteIfNeeded(pidFilePath)} --unity-instance-token {instanceToken}";
-            }
+            string stateFilePath = GetSharedStateFilePath(port);
+            string launchArguments =
+                $"{arguments} --unity-instance-token {instanceToken} --state-file {QuoteArgument(stateFilePath)}";
+            string launchCommand = $"{QuoteIfNeeded(fileName)} {launchArguments}";
 
             bool hideServerWindow = quiet || McpProjectSettings.ShouldHideServerWindow();
             bool shouldStart = hideServerWindow || EditorUtility.DisplayDialog(
                 "启动本地 HTTP Server",
-                $"即将以 HTTP 模式启动中心 MCP Server：\n\n{displayCommand}\n\n" +
-                "是否继续？",
+                $"即将以 HTTP 模式启动共享中心 MCP Server：\n\n{displayCommand}\n\n是否继续？",
                 "启动 Server",
                 "取消");
 
-            if (shouldStart)
-            {
-                try
-                {
-                    // Clear any stale handshake state from prior launches.
-                    ClearLocalServerPidTracking();
+            if (!shouldStart) return false;
 
-                    // Best-effort: delete stale pidfile if it exists.
-                    try
-                    {
-                        if (!string.IsNullOrEmpty(pidFilePath) && File.Exists(pidFilePath))
-                        {
-                            File.Delete(pidFilePath);
-                        }
-                    }
-                    catch { }
-
-                    string launchArguments = arguments;
-                    if (!string.IsNullOrEmpty(pidFilePath))
-                    {
-                        launchArguments = $"{arguments} --pidfile {QuoteIfNeeded(pidFilePath)} --unity-instance-token {instanceToken}";
-                    }
-
-                    var startInfo = hideServerWindow
-                        ? CreateHiddenProcessStartInfo(fileName, launchArguments, launchCommand)
-                        : CreateTerminalProcessStartInfo(launchCommand);
-                    var process = System.Diagnostics.Process.Start(startInfo);
-                    if (hideServerWindow)
-                    {
-                        AttachHiddenServerLoggers(process);
-                    }
-                    if (!string.IsNullOrEmpty(pidFilePath))
-                    {
-                        StoreLocalHttpServerHandshake(pidFilePath, instanceToken);
-                    }
-                    if (process != null && portForPid > 0)
-                    {
-                        StoreLocalServerPidTracking(process.Id, portForPid, ComputeShortHash(launchCommand));
-                    }
-                    McpLog.Info($"已启动本地 HTTP Server（端口 {portForPid}）。");
-                    return true;
-                }
-                catch (Exception ex)
-                {
-                    McpLog.Error($"启动中心 MCP Server 失败: {ex.Message}");
-                    if (!quiet)
-                    {
-                        EditorUtility.DisplayDialog(
-                            "启动失败",
-                            $"中心 MCP Server 启动失败：{ex.Message}",
-                            "确定");
-                    }
-                    return false;
-                }
-            }
-
-            return false;
-        }
-
-        /// <summary>
-        /// Stop the local HTTP server by finding the process listening on the configured port
-        /// </summary>
-        public bool StopLocalHttpServer()
-        {
-            return StopLocalHttpServerInternal(quiet: false);
-        }
-
-        public bool StopManagedLocalHttpServer()
-        {
-            if (!TryGetLocalHttpServerHandshake(out var pidFilePath, out _))
-            {
-                return false;
-            }
-
-            int port = 0;
-            if (!TryGetPortFromPidFilePath(pidFilePath, out port) || port <= 0)
-            {
-                string baseUrl = HttpEndpointUtility.GetBaseUrl();
-                if (IsLocalUrl(baseUrl)
-                    && Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri)
-                    && uri.Port > 0)
-                {
-                    port = uri.Port;
-                }
-            }
-
-            if (port <= 0)
-            {
-                return false;
-            }
-
-            return StopLocalHttpServerInternal(quiet: true, portOverride: port, allowNonLocalUrl: true);
-        }
-
-        public bool IsLocalHttpServerRunning()
-        {
             try
             {
-                string httpUrl = HttpEndpointUtility.GetBaseUrl();
-                if (!IsLocalUrl(httpUrl))
+                DeleteSharedServerState(port);
+
+                // Pre-write tentative state so other editors can discover token/dir immediately;
+                // the Python server overwrites this file with its exact PID on startup.
+                WriteSharedServerState(port, new SharedServerState
                 {
-                    return false;
-                }
+                    Pid = 0,
+                    Host = uri.Host,
+                    Port = port,
+                    Version = AssetPathUtility.GetPackageVersion(),
+                    ServerFlavor = ExpectedServerFlavor,
+                    ProtocolVersion = 2,
+                    Token = instanceToken,
+                    ServerDir = serverDirectory,
+                    StartedUtc = DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture)
+                });
 
-                if (!Uri.TryCreate(httpUrl, UriKind.Absolute, out var uri) || uri.Port <= 0)
-                {
-                    return false;
-                }
+                var startInfo = hideServerWindow
+                    ? CreateDetachedHiddenProcessStartInfo(fileName, launchArguments, port)
+                    : CreateTerminalProcessStartInfo(launchCommand, port);
 
-                int port = uri.Port;
-
-                // Handshake path: if we have a pidfile+token and the PID is still the listener, treat as running.
-                if (TryGetLocalHttpServerHandshake(out var pidFilePath, out var instanceToken)
-                    && TryReadPidFromPidFile(pidFilePath, out var pidFromFile)
-                    && pidFromFile > 0)
-                {
-                    var pidsNow = GetListeningProcessIdsForPort(port);
-                    if (pidsNow.Contains(pidFromFile))
-                    {
-                        return true;
-                    }
-                }
-
-                var pids = GetListeningProcessIdsForPort(port);
-                if (pids.Count == 0)
-                {
-                    return false;
-                }
-
-                // Strong signal: stored PID is still the listener.
-                if (TryGetStoredLocalServerPid(port, out int storedPid) && storedPid > 0)
-                {
-                    if (pids.Contains(storedPid))
-                    {
-                        return true;
-                    }
-                }
-
-                // Best-effort: if anything listening looks like our server, treat as running.
-                foreach (var pid in pids)
-                {
-                    if (pid <= 0) continue;
-                    if (LooksLikeMcpServerProcess(pid))
-                    {
-                        return true;
-                    }
-                }
-
-                return false;
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
-        /// <summary>
-        /// Probe the running local MCP HTTP server's version via the unauthenticated
-        /// GET /plugin/diagnostics endpoint and compare server.version against
-        /// AssetPathUtility.GetPackageVersion() (the two are version-locked by convention).
-        /// Only a clearly-read, clearly-different version returns Mismatch; any probe
-        /// failure (timeout, non-2xx, unparsable, missing field, server still starting)
-        /// returns Unknown so callers never kill a healthy-but-busy shared server.
-        /// </summary>
-        public ServerVersionCheck CheckRunningServerVersion()
-        {
-            try
-            {
-                string baseUrl = HttpEndpointUtility.GetBaseUrl().TrimEnd('/');
-                // Task.Run 包裹后再同步阻塞：避免在 Unity 主线程直接 GetResult() 时
-                // HttpClient 续体捕获 Editor SynchronizationContext 造成死锁。
-                string body = Task.Run(() => VersionCheckHttpClient.GetStringAsync($"{baseUrl}/plugin/diagnostics"))
-                    .GetAwaiter().GetResult();
-                string serverVersion = JObject.Parse(body)["server"]?["version"]?.ToString();
-                if (string.IsNullOrEmpty(serverVersion))
-                {
-                    McpLog.Debug("中心 MCP HTTP Server 诊断应答缺少 server.version 字段（视为 Unknown）。");
-                    return ServerVersionCheck.Unknown;
-                }
-
-                string packageVersion = AssetPathUtility.GetPackageVersion();
-                if (string.IsNullOrEmpty(packageVersion) || packageVersion == "unknown")
-                {
-                    // 本地包版本都取不到时无法可靠判定"不一致"，按 Unknown 处理避免误杀
-                    return ServerVersionCheck.Unknown;
-                }
-
-                if (VersionsMatch(serverVersion, packageVersion))
-                {
-                    return ServerVersionCheck.Compatible;
-                }
-
-                McpLog.Warn($"中心 MCP HTTP Server 版本不一致（运行中: {serverVersion}，当前包: {packageVersion}）。");
-                return ServerVersionCheck.Mismatch;
+                System.Diagnostics.Process.Start(startInfo);
+                McpLog.Info($"已启动共享中心 MCP Server（{baseUrl}，日志：{GetSharedLaunchLogPath(port)}）。");
+                return true;
             }
             catch (Exception ex)
             {
-                McpLog.Debug($"中心 MCP HTTP Server 版本探测失败（视为 Unknown）：{ex.Message}");
-                return ServerVersionCheck.Unknown;
-            }
-        }
-
-        /// <summary>
-        /// Version comparison aligned with the server side (plugin_hub.py strips any
-        /// "+suffix" and lowercases before comparing): ignore "+..." build metadata
-        /// on both sides and compare case-insensitively.
-        /// </summary>
-        private static bool VersionsMatch(string serverVersion, string packageVersion)
-        {
-            return string.Equals(
-                StripVersionSuffix(serverVersion),
-                StripVersionSuffix(packageVersion),
-                StringComparison.OrdinalIgnoreCase);
-        }
-
-        private static string StripVersionSuffix(string version)
-        {
-            if (string.IsNullOrEmpty(version))
-            {
-                return string.Empty;
-            }
-
-            int plusIndex = version.IndexOf('+');
-            return (plusIndex >= 0 ? version.Substring(0, plusIndex) : version).Trim();
-        }
-
-        /// <summary>
-        /// Ownership requires a live listener whose exact --pidfile argument belongs to
-        /// this project, or whose token matches this project's scoped launch handshake.
-        /// A pidfile alone only records a PID; it does not prove process ownership.
-        /// </summary>
-        public bool IsRunningServerOwnedByThisProject()
-        {
-            try
-            {
-                string httpUrl = HttpEndpointUtility.GetBaseUrl();
-                if (!IsLocalUrl(httpUrl) || !Uri.TryCreate(httpUrl, UriKind.Absolute, out var uri) || uri.Port <= 0)
-                    return false;
-                return TryGetOwnedLiveServerProcess(uri.Port, out _, out _);
-            }
-            catch
-            {
+                McpLog.Error($"启动中心 MCP Server 失败: {ex.Message}");
+                if (!quiet)
+                {
+                    EditorUtility.DisplayDialog("启动失败", $"中心 MCP Server 启动失败：{ex.Message}", "确定");
+                }
                 return false;
             }
         }
+
+        public bool StopLocalHttpServer() => StopLocalHttpServerInternal(quiet: false);
+
+        public bool StopManagedLocalHttpServer() => StopLocalHttpServerInternal(quiet: true, allowNonLocalUrl: true);
 
         private bool StopLocalHttpServerInternal(bool quiet, int? portOverride = null, bool allowNonLocalUrl = false)
         {
@@ -939,72 +759,111 @@ namespace MCPForUnity.Editor.Services
                 if (!quiet) McpLog.Warn("Cannot stop server: URL is not local.");
                 return false;
             }
+
             try
             {
                 int port = portOverride ?? new Uri(httpUrl).Port;
                 if (port <= 0) return false;
-                string ownPidFile = GetLocalHttpServerPidFilePath(port);
-                if (GetListeningProcessIdsForPort(port).Count == 0)
-                {
-                    try { File.Delete(ownPidFile); } catch { }
-                    ClearLocalServerPidTracking();
-                    if (!quiet) McpLog.Info($"No process found listening on port {port}");
-                    return false;
-                }
-                if (!TryGetOwnedLiveServerProcess(port, out int ownedPid, out string pidFilePath))
+
+                var probe = ProbeServerHealth();
+                if (probe.Status == ServerProbeStatus.ForeignServer)
                 {
                     if (!quiet)
-                        McpLog.Warn($"Refusing to stop port {port}: no listener proved this project's exact --pidfile argument or scoped launch token.");
+                    {
+                        McpLog.Warn($"拒绝停止端口 {port}：{probe.Details}。");
+                    }
                     return false;
                 }
-                if (!TerminateProcess(ownedPid))
+
+                if (probe.Status == ServerProbeStatus.NotRunning && GetListeningProcessIdsForPort(port).Count == 0)
                 {
-                    if (!quiet) McpLog.Warn($"Failed to terminate the project-owned HTTP server on port {port}.");
+                    DeleteSharedServerState(port);
+                    if (!quiet) McpLog.Info($"端口 {port} 当前没有运行中的中心 Server。");
                     return false;
                 }
-                var deadline = DateTime.UtcNow.AddSeconds(10);
-                while (DateTime.UtcNow < deadline && GetListeningProcessIdsForPort(port).Contains(ownedPid))
-                    System.Threading.Thread.Sleep(100);
-                if (GetListeningProcessIdsForPort(port).Contains(ownedPid))
+
+                TryReadSharedServerState(port, out var state);
+
+                // 1) Preferred path: authenticated loopback graceful shutdown via POST /admin/shutdown.
+                if (state != null && !string.IsNullOrEmpty(state.Token))
                 {
-                    if (!quiet) McpLog.Warn($"The project-owned HTTP server is still listening on port {port}; startup must not proceed.");
+                    if (TryRequestGracefulShutdown(HttpEndpointUtility.GetLoopbackProbeBaseUrl(), state.Token))
+                    {
+                        if (WaitForPortFree(port, TimeSpan.FromSeconds(6)))
+                        {
+                            DeleteSharedServerState(port);
+                            if (!quiet) McpLog.Info($"已优雅停止中心 MCP Server（端口 {port}）。");
+                            return true;
+                        }
+                    }
+                }
+
+                // 2) Fallback: terminate verified Sora server PID (from /health pid or shared state or listening cmdline).
+                var targetPids = new List<int>();
+                if (probe.ServerPid.HasValue && probe.ServerPid.Value > 0)
+                {
+                    targetPids.Add(probe.ServerPid.Value);
+                }
+                if (state != null && state.Pid > 0 && !targetPids.Contains(state.Pid))
+                {
+                    targetPids.Add(state.Pid);
+                }
+
+                var listeners = GetListeningProcessIdsForPort(port);
+                foreach (int listenerPid in listeners)
+                {
+                    if (listenerPid <= 0 || listenerPid == GetCurrentProcessIdSafe()) continue;
+                    if (!targetPids.Contains(listenerPid) && LooksLikeSoraMcpServerProcess(listenerPid))
+                    {
+                        targetPids.Add(listenerPid);
+                    }
+                }
+
+                bool anyTerminated = false;
+                foreach (int pid in targetPids)
+                {
+                    if (pid <= 0 || pid == GetCurrentProcessIdSafe()) continue;
+                    if (listeners.Count > 0 && !listeners.Contains(pid) && probe.ServerPid != pid) continue;
+                    if (TerminateProcess(pid))
+                    {
+                        anyTerminated = true;
+                    }
+                }
+
+                if (!anyTerminated)
+                {
+                    if (!quiet) McpLog.Warn($"无法停止端口 {port} 上的 Server（未找到可确认归属的 Sora Unity MCP 进程）。");
                     return false;
                 }
-                try { File.Delete(pidFilePath); } catch { }
-                ClearLocalServerPidTracking();
-                if (!quiet) McpLog.Info($"Stopped the project-owned HTTP server on port {port}.");
+
+                if (!WaitForPortFree(port, TimeSpan.FromSeconds(8)))
+                {
+                    if (!quiet) McpLog.Warn($"端口 {port} 仍在监听中，停止操作超时。");
+                    return false;
+                }
+
+                DeleteSharedServerState(port);
+                if (!quiet) McpLog.Info($"已停止中心 MCP Server（端口 {port}）。");
                 return true;
             }
             catch (Exception ex)
             {
-                if (!quiet) McpLog.Error($"Failed to stop server: {ex.Message}");
+                if (!quiet) McpLog.Error($"停止中心 Server 失败: {ex.Message}");
                 return false;
             }
         }
 
-        private static bool TryGetUnixProcessArgs(int pid, out string argsLower)
+        private static bool TryRequestGracefulShutdown(string baseUrl, string token)
         {
-            argsLower = string.Empty;
             try
             {
-                if (Application.platform == RuntimePlatform.WindowsEditor)
+                return Task.Run(async () =>
                 {
-                    return false;
-                }
-
-                string psPath = "/bin/ps";
-                if (!File.Exists(psPath)) psPath = "ps";
-
-                bool ok = ExecPath.TryRun(psPath, $"-p {pid} -ww -o args=", Application.dataPath, out var stdout, out var stderr, 5000);
-                if (!ok && string.IsNullOrWhiteSpace(stdout))
-                {
-                    return false;
-                }
-                string combined = ((stdout ?? string.Empty) + "\n" + (stderr ?? string.Empty)).Trim();
-                if (string.IsNullOrEmpty(combined)) return false;
-                // Normalize for matching to tolerate ps wrapping/newlines.
-                argsLower = NormalizeForMatch(combined);
-                return true;
+                    using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl.TrimEnd('/')}/admin/shutdown");
+                    req.Headers.Add("X-Unity-MCP-Token", token);
+                    using var resp = await AdminHttpClient.SendAsync(req).ConfigureAwait(false);
+                    return resp.IsSuccessStatusCode;
+                }).GetAwaiter().GetResult();
             }
             catch
             {
@@ -1012,313 +871,31 @@ namespace MCPForUnity.Editor.Services
             }
         }
 
-        private static bool TryGetPortFromPidFilePath(string pidFilePath, out int port)
+        private bool WaitForPortFree(int port, TimeSpan timeout)
         {
-            port = 0;
-            if (string.IsNullOrEmpty(pidFilePath))
+            var deadline = DateTime.UtcNow + timeout;
+            while (DateTime.UtcNow < deadline)
             {
-                return false;
-            }
-
-            try
-            {
-                string fileName = Path.GetFileNameWithoutExtension(pidFilePath);
-                if (string.IsNullOrEmpty(fileName))
+                if (GetListeningProcessIdsForPort(port).Count == 0)
                 {
-                    return false;
+                    return true;
                 }
-
-                const string prefix = "mcp_http_";
-                if (!fileName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                {
-                    return false;
-                }
-
-                string portText = fileName.Substring(prefix.Length);
-                return int.TryParse(portText, out port) && port > 0;
+                Thread.Sleep(150);
             }
-            catch
-            {
-                port = 0;
-                return false;
-            }
+            return GetListeningProcessIdsForPort(port).Count == 0;
         }
 
-        private List<int> GetListeningProcessIdsForPort(int port)
-        {
-            var results = new List<int>();
-            try
-            {
-                string stdout, stderr;
-                bool success;
-
-                if (Application.platform == RuntimePlatform.WindowsEditor)
-                {
-                    // Run netstat -ano directly (without findstr) and filter in C#.
-                    // Using findstr in a pipe causes the entire command to return exit code 1 when no matches are found,
-                    // which ExecPath.TryRun interprets as failure. Running netstat alone gives us exit code 0 on success.
-                    success = ExecPath.TryRun("netstat.exe", "-ano", Application.dataPath, out stdout, out stderr);
-
-                    // Process stdout regardless of success flag - netstat might still produce valid output
-                    if (!string.IsNullOrEmpty(stdout))
-                    {
-                        string portSuffix = $":{port}";
-                        var lines = stdout.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-                        foreach (var line in lines)
-                        {
-                            // Windows netstat format: Proto  Local Address          Foreign Address        State           PID
-                            // Example: TCP    0.0.0.0:8080           0.0.0.0:0              LISTENING       12345
-                            if (line.Contains("LISTENING") && line.Contains(portSuffix))
-                            {
-                                var parts = line.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-                                // Verify the local address column actually ends with :{port}
-                                // parts[0] = Proto (TCP), parts[1] = Local Address, parts[2] = Foreign Address, parts[3] = State, parts[4] = PID
-                                if (parts.Length >= 5)
-                                {
-                                    string localAddr = parts[1];
-                                    if (localAddr.EndsWith(portSuffix) && int.TryParse(parts[parts.Length - 1], out int pid))
-                                    {
-                                        results.Add(pid);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                else
-                {
-                    // lsof: only return LISTENers (avoids capturing random clients)
-                    // Use /usr/sbin/lsof directly as it might not be in PATH for Unity
-                    string lsofPath = "/usr/sbin/lsof";
-                    if (!System.IO.File.Exists(lsofPath)) lsofPath = "lsof"; // Fallback
-
-                    // -nP: avoid DNS/service name lookups; faster and less error-prone
-                    success = ExecPath.TryRun(lsofPath, $"-nP -iTCP:{port} -sTCP:LISTEN -t", Application.dataPath, out stdout, out stderr);
-                    if (success && !string.IsNullOrWhiteSpace(stdout))
-                    {
-                        var pidStrings = stdout.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-                        foreach (var pidString in pidStrings)
-                        {
-                            if (int.TryParse(pidString.Trim(), out int pid))
-                            {
-                                results.Add(pid);
-                            }
-                        }
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                McpLog.Warn($"Error checking port {port}: {ex.Message}");
-            }
-            return results.Distinct().ToList();
-        }
-
-        private static int GetCurrentProcessIdSafe()
-        {
-            try { return System.Diagnostics.Process.GetCurrentProcess().Id; }
-            catch { return -1; }
-        }
-
-        private bool LooksLikeMcpServerProcess(int pid)
-        {
-            try
-            {
-                // Windows best-effort: First check process name with tasklist, then try to get command line with wmic
-                if (Application.platform == RuntimePlatform.WindowsEditor)
-                {
-                    // Step 1: Check if process name matches known server executables
-                    ExecPath.TryRun("cmd.exe", $"/c tasklist /FI \"PID eq {pid}\"", Application.dataPath, out var tasklistOut, out var tasklistErr, 5000);
-                    string tasklistCombined = ((tasklistOut ?? string.Empty) + "\n" + (tasklistErr ?? string.Empty)).ToLowerInvariant();
-
-                    // Check for common process names
-                    bool isPythonOrUv = tasklistCombined.Contains("python") || tasklistCombined.Contains("uvx") || tasklistCombined.Contains("uv.exe")
-                                        || tasklistCombined.Contains("mcp-for-unity.exe") || tasklistCombined.Contains("mcp_for_unity.exe");
-                    if (!isPythonOrUv)
-                    {
-                        return false;
-                    }
-
-                    // Step 2: Try to get command line with wmic for better validation
-                    ExecPath.TryRun("cmd.exe", $"/c wmic process where \"ProcessId={pid}\" get CommandLine /value", Application.dataPath, out var wmicOut, out var wmicErr, 5000);
-                    string wmicCombined = ((wmicOut ?? string.Empty) + "\n" + (wmicErr ?? string.Empty)).ToLowerInvariant();
-                    string wmicCompact = NormalizeForMatch(wmicOut ?? string.Empty);
-
-                    // If we can see the command line, validate it's our server
-                    if (!string.IsNullOrEmpty(wmicCombined) && wmicCombined.Contains("commandline="))
-                    {
-                        bool mentionsMcp = wmicCompact.Contains("mcp-for-unity")
-                                           || wmicCompact.Contains("mcp_for_unity")
-                                           || wmicCompact.Contains("mcpforunity")
-                                           || wmicCompact.Contains("mcpforunityserver");
-                        bool mentionsTransport = wmicCompact.Contains("--transporthttp") || (wmicCompact.Contains("--transport") && wmicCompact.Contains("http"));
-                        bool mentionsUvicorn = wmicCombined.Contains("uvicorn");
-
-                        if (mentionsMcp || mentionsTransport || mentionsUvicorn)
-                        {
-                            return true;
-                        }
-                    }
-
-                    // Fall back to just checking for python/uv processes if wmic didn't give us details
-                    // This is less precise but necessary for cases where wmic access is restricted
-                    return isPythonOrUv;
-                }
-
-                // macOS/Linux: ps -p pid -ww -o comm= -o args=
-                // Use -ww to avoid truncating long command lines (important for reliably spotting 'mcp-for-unity').
-                // Use an absolute ps path to avoid relying on PATH inside the Unity Editor process.
-                string psPath = "/bin/ps";
-                if (!File.Exists(psPath)) psPath = "ps";
-                // Important: ExecPath.TryRun returns false when exit code != 0, but ps output can still be useful.
-                // Always parse stdout/stderr regardless of exit code to avoid false negatives.
-                ExecPath.TryRun(psPath, $"-p {pid} -ww -o comm= -o args=", Application.dataPath, out var psOut, out var psErr, 5000);
-                string raw = ((psOut ?? string.Empty) + "\n" + (psErr ?? string.Empty)).Trim();
-                string s = raw.ToLowerInvariant();
-                string sCompact = NormalizeForMatch(raw);
-                if (!string.IsNullOrEmpty(s))
-                {
-                    bool mentionsMcp = sCompact.Contains("mcp-for-unity")
-                                       || sCompact.Contains("mcp_for_unity")
-                                       || sCompact.Contains("mcpforunity");
-
-                    // If it explicitly mentions the server package/entrypoint, that is sufficient.
-                    // Note: Check before Unity exclusion since "mcp-for-unity" contains "unity".
-                    if (mentionsMcp)
-                    {
-                        return true;
-                    }
-
-                    // Explicitly never kill Unity / Unity Hub processes
-                    // Note: explicit !mentionsMcp is defensive; we already return early for mentionsMcp above.
-                    if (s.Contains("unityhub") || s.Contains("unity hub") || (s.Contains("unity") && !mentionsMcp))
-                    {
-                        return false;
-                    }
-
-                    // Positive indicators
-                    bool mentionsUvx = s.Contains("uvx") || s.Contains(" uvx ");
-                    bool mentionsUv = s.Contains("uv ") || s.Contains("/uv");
-                    bool mentionsPython = s.Contains("python");
-                    bool mentionsUvicorn = s.Contains("uvicorn");
-                    bool mentionsTransport = sCompact.Contains("--transporthttp") || (sCompact.Contains("--transport") && sCompact.Contains("http"));
-
-                    // Accept if it looks like uv/uvx/python launching our server package/entrypoint
-                    if ((mentionsUvx || mentionsUv || mentionsPython || mentionsUvicorn) && mentionsTransport)
-                    {
-                        return true;
-                    }
-                }
-            }
-            catch { }
-
-            return false;
-        }
-
-        private static void LogStopDiagnosticsOnce(int pid, string details)
-        {
-            try
-            {
-                if (LoggedStopDiagnosticsPids.Contains(pid))
-                {
-                    return;
-                }
-                LoggedStopDiagnosticsPids.Add(pid);
-                McpLog.Debug($"[StopLocalHttpServer] PID {pid} did not match server heuristics. {details}");
-            }
-            catch { }
-        }
-
-        private static string TrimForLog(string s)
-        {
-            if (string.IsNullOrEmpty(s)) return string.Empty;
-            const int max = 500;
-            if (s.Length <= max) return s;
-            return s.Substring(0, max) + "...(truncated)";
-        }
-
-        private bool TerminateProcess(int pid)
-        {
-            try
-            {
-                string stdout, stderr;
-                if (Application.platform == RuntimePlatform.WindowsEditor)
-                {
-                    // taskkill without /F first; fall back to /F if needed.
-                    bool ok = ExecPath.TryRun("taskkill", $"/PID {pid} /T", Application.dataPath, out stdout, out stderr);
-                    if (!ok)
-                    {
-                        ok = ExecPath.TryRun("taskkill", $"/F /PID {pid} /T", Application.dataPath, out stdout, out stderr);
-                    }
-                    return ok;
-                }
-                else
-                {
-                    // Try a graceful termination first, then escalate if the process is still alive.
-                    // Note: `kill -15` can succeed (exit 0) even if the process takes time to exit,
-                    // so we verify and only escalate when needed.
-                    string killPath = "/bin/kill";
-                    if (!File.Exists(killPath)) killPath = "kill";
-                    ExecPath.TryRun(killPath, $"-15 {pid}", Application.dataPath, out stdout, out stderr);
-
-                    // Wait briefly for graceful shutdown.
-                    var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(8);
-                    while (DateTime.UtcNow < deadline)
-                    {
-                        if (!ProcessExistsUnix(pid))
-                        {
-                            return true;
-                        }
-                        System.Threading.Thread.Sleep(100);
-                    }
-
-                    // Escalate.
-                    ExecPath.TryRun(killPath, $"-9 {pid}", Application.dataPath, out stdout, out stderr);
-                    return !ProcessExistsUnix(pid);
-                }
-            }
-            catch (Exception ex)
-            {
-                McpLog.Error($"Error killing process {pid}: {ex.Message}");
-                return false;
-            }
-        }
-
-        private static bool ProcessExistsUnix(int pid)
-        {
-            try
-            {
-                // ps exits non-zero when PID is not found.
-                string psPath = "/bin/ps";
-                if (!File.Exists(psPath)) psPath = "ps";
-                ExecPath.TryRun(psPath, $"-p {pid} -o pid=", Application.dataPath, out var stdout, out var stderr, 2000);
-                string combined = ((stdout ?? string.Empty) + "\n" + (stderr ?? string.Empty)).Trim();
-                return !string.IsNullOrEmpty(combined) && combined.Any(char.IsDigit);
-            }
-            catch
-            {
-                return true; // Assume it exists if we cannot verify.
-            }
-        }
-
-        /// <summary>
-        /// Attempts to build the command used for starting the local HTTP server
-        /// </summary>
+        // ------------------------------------------------------------------
+        // Command building & dependency verification
+        // ------------------------------------------------------------------
         public bool TryGetLocalHttpServerCommand(out string command, out string error)
         {
             command = null;
             error = null;
-            if (!TryGetLocalHttpServerCommandParts(
-                    out var fileName,
-                    out var args,
-                    out var displayCommand,
-                    out _,
-                    out error))
+            if (!TryGetLocalHttpServerCommandParts(out _, out _, out string displayCommand, out _, out error))
             {
                 return false;
             }
-
-            // Maintain existing behavior: return a single command string suitable for display/copy.
             command = displayCommand;
             return true;
         }
@@ -1336,21 +913,20 @@ namespace MCPForUnity.Editor.Services
             serverDirectory = null;
             error = null;
 
-            bool useHttpTransport = McpProjectSettings.GetUseHttpTransport();
-            if (!useHttpTransport)
+            if (!McpProjectSettings.GetUseHttpTransport())
             {
                 error = "HTTP 连接方式未启用。请先在 UnityMCP 面板中启用 HTTP 本机模式。";
                 return false;
             }
 
             string httpUrl = HttpEndpointUtility.GetBaseUrl();
-            if (!IsLocalUrl())
+            if (!IsLocalUrl(httpUrl))
             {
-                error = $"当前 HTTP 地址 ({httpUrl}) 不是本机地址。本地 Server 启动仅支持 localhost/127.0.0.1/0.0.0.0/::1。";
+                error = $"当前 HTTP 地址 ({httpUrl}) 不是本机地址。本地 Server 启动仅支持 127.0.0.1/localhost/0.0.0.0/::1。";
                 return false;
             }
 
-            var (uvxPath, fromUrl, packageName) = AssetPathUtility.GetUvxCommandParts();
+            string uvxPath = GetCachedUvxPath();
             if (string.IsNullOrEmpty(uvxPath))
             {
                 error = "没有找到 uv/uvx。请安装 uv，或在高级设置中指定 uvx 路径。";
@@ -1358,48 +934,52 @@ namespace MCPForUnity.Editor.Services
             }
 
             string uvPath = BuildUvPathFromUvx(uvxPath);
+            string packageName = "mcp-for-unity";
 
             serverDirectory = AssetPathUtility.GetLocalServerPath();
-            bool useManagedDeployment = McpConfigurationHelper.PathsEqual(
-                serverDirectory, ServerDeploymentService.GetProjectServerPath());
-            if (useManagedDeployment && !ServerDeploymentService.EnsureProjectLocalServer(out string deployMessage))
+            if (string.IsNullOrWhiteSpace(serverDirectory))
             {
-                if (ServerDeploymentService.HasRunnableProjectServer())
+                serverDirectory = ServerDeploymentService.GetSharedServerPath();
+            }
+
+            bool isSharedTarget = McpConfigurationHelper.PathsEqual(serverDirectory, ServerDeploymentService.GetSharedServerPath());
+            bool isProjectTarget = McpConfigurationHelper.PathsEqual(serverDirectory, ServerDeploymentService.GetProjectServerPath());
+
+            if (isSharedTarget || isProjectTarget)
+            {
+                bool deployed = ServerDeploymentService.EnsureServerDeployed(
+                    serverDirectory,
+                    allowDowngrade: isProjectTarget,
+                    out string deployMessage);
+                if (!deployed)
                 {
-                    McpLog.Warn($"MCP Server 部署/同步失败，继续使用项目内现有服务端：{deployMessage}");
-                }
-                else
-                {
-                    error = deployMessage;
-                    return false;
+                    if (ServerDeploymentService.HasRunnableServer(serverDirectory))
+                    {
+                        McpLog.Warn($"MCP Server 同步失败，继续使用现有运行时：{deployMessage}");
+                    }
+                    else
+                    {
+                        error = deployMessage;
+                        return false;
+                    }
                 }
             }
 
-            if (!AssetPathUtility.TryGetPrivateServerSource(out fromUrl, out error))
+            if (!AssetPathUtility.TryGetPrivateServerSource(out _, out error))
             {
                 return false;
             }
 
-            // An explicit custom source runs in place; only the managed default directory may be synchronized.
             string args = $"run --project {QuoteArgument(serverDirectory)} --frozen {packageName} --transport http --http-url {httpUrl}";
-
             fileName = uvPath;
             arguments = args;
             displayCommand = $"{QuoteIfNeeded(uvPath)} {args}";
             return true;
         }
 
-        private static string GetLocalHttpServerLogDirectory()
-        {
-            string dir = Path.Combine(GetProjectRootPath(), "Library", "MCPForUnity", "Logs");
-            Directory.CreateDirectory(dir);
-            return dir;
-        }
-
         private bool TryEnsureServerDependencies(string uvPath, string serverDirectory, bool allowOnlineInitialize, out string error)
         {
             error = null;
-
             if (string.IsNullOrWhiteSpace(uvPath))
             {
                 error = "没有找到 uv。请安装 uv，或在高级设置中指定 uvx 路径。";
@@ -1415,7 +995,7 @@ namespace MCPForUnity.Editor.Services
             string wheelhouseError;
             if (Directory.Exists(wheelhouse) && Directory.EnumerateFiles(wheelhouse, "*.whl").Any())
             {
-                McpLog.Info("检测到包内离线依赖，优先执行离线安装。");
+                McpLog.Info($"检测到包内离线依赖，优先执行离线安装：{wheelhouse}");
                 if (TryInstallServerDependenciesFromWheelhouse(uvPath, serverDirectory, wheelhouse, out wheelhouseError))
                 {
                     if (TryVerifyServerDependenciesOffline(uvPath, serverDirectory, out error))
@@ -1427,41 +1007,36 @@ namespace MCPForUnity.Editor.Services
                 }
                 else
                 {
-                    McpLog.Warn($"包内离线依赖安装失败，将尝试联网：{wheelhouseError}");
+                    McpLog.Warn($"包内离线依赖安装失败，将尝试联网初始化：{wheelhouseError}");
                 }
             }
             else
             {
-                wheelhouseError = $"包内未找到离线依赖目录: {wheelhouse}";
+                wheelhouseError = $"未找到包内离线依赖目录: {wheelhouse}";
             }
 
             if (!allowOnlineInitialize)
             {
                 error =
-                    "项目内 MCP Server 的本地依赖不完整，且无法完成离线安装。\n\n" +
+                    "共享 MCP Server 的本地依赖不完整，且无法完成离线安装。\n\n" +
                     $"Server 目录: {serverDirectory}\n\n{wheelhouseError}";
                 return false;
             }
 
-            McpLog.Info("项目内 MCP Server 依赖未就绪，开始联网初始化一次（最长等待 15 分钟）。");
+            McpLog.Info($"正在联网初始化共享 MCP Server Python 运行时与依赖（最长等待 15 分钟）：{serverDirectory}");
             string initArgs = $"run --project {QuoteArgument(serverDirectory)} --frozen python -c {QuoteArgument("import fastmcp")}";
-            if (!ExecuteUvCommand(
-                    uvPath,
-                    initArgs,
-                    out var initStdout,
-                    out var initStderr,
-                    ServerDependencyInstallTimeoutMs))
+            if (!ExecuteUvCommand(uvPath, initArgs, OnlineDepInitTimeoutMs, out string initStdout, out string initStderr, serverDirectory))
             {
                 string combinedInitOutput = string.Join(
                     Environment.NewLine,
                     new[] { initStderr, initStdout }.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()));
                 if (string.IsNullOrWhiteSpace(combinedInitOutput))
                 {
-                    combinedInitOutput = "uv 初始化项目内 MCP Server 失败，但没有返回详细输出。";
+                    combinedInitOutput = "uv 初始化共享 MCP Server 超时或失败，未返回详细输出。";
                 }
 
                 error =
-                    "项目内 MCP Server 初始化失败。请检查网络、uv、Python 版本或依赖源配置。\n\n" +
+                    "共享 MCP Server 依赖初始化失败。请检查网络、uv 或镜像源配置（如 UV_DEFAULT_INDEX / UV_PYTHON_INSTALL_MIRROR）。\n\n" +
                     $"Server 目录: {serverDirectory}\n\n" +
                     $"包内离线依赖: {wheelhouseError}\n\n" +
                     combinedInitOutput;
@@ -1484,12 +1059,7 @@ namespace MCPForUnity.Editor.Services
             if (!File.Exists(venvPython))
             {
                 string venvArgs = $"venv --allow-existing {QuoteArgument(venvPath)}";
-                if (!ExecuteUvCommand(
-                        uvPath,
-                        venvArgs,
-                        out var venvStdout,
-                        out var venvStderr,
-                        ServerDependencyInstallTimeoutMs))
+                if (!ExecuteUvCommand(uvPath, venvArgs, OnlineDepInitTimeoutMs, out string venvStdout, out string venvStderr, serverDirectory))
                 {
                     error = BuildUvFailure("uv 创建虚拟环境失败", venvStdout, venvStderr);
                     return false;
@@ -1502,18 +1072,13 @@ namespace MCPForUnity.Editor.Services
                 }
             }
 
-            // uv sync --frozen uses the exact PyPI URLs in uv.lock and ignores --find-links.
-            // uv pip install resolves the locked versions from the bundled wheelhouse instead.
+            // uv sync --frozen uses exact PyPI URLs in uv.lock and ignores --find-links.
+            // uv pip install resolves locked versions directly from the bundled offline wheelhouse.
             string args =
                 $"pip install --python {QuoteArgument(venvPython)} --offline " +
                 $"--find-links {QuoteArgument(wheelhouse)} --no-progress -e {QuoteArgument(serverDirectory)}";
 
-            if (ExecuteUvCommand(
-                    uvPath,
-                    args,
-                    out var stdout,
-                    out var stderr,
-                    ServerDependencyInstallTimeoutMs))
+            if (ExecuteUvCommand(uvPath, args, OnlineDepInitTimeoutMs, out string stdout, out string stderr, serverDirectory))
             {
                 return true;
             }
@@ -1524,7 +1089,7 @@ namespace MCPForUnity.Editor.Services
 
         private static string GetVirtualEnvironmentPythonPath(string venvPath)
         {
-            return Application.platform == RuntimePlatform.WindowsEditor
+            return IsWindows
                 ? Path.Combine(venvPath, "Scripts", "python.exe")
                 : Path.Combine(venvPath, "bin", "python");
         }
@@ -1545,7 +1110,7 @@ namespace MCPForUnity.Editor.Services
             string importStatement = string.Join("; ", RequiredServerPythonModules.Select(module => $"import {module}"));
             string args = $"run --project {QuoteArgument(serverDirectory)} --frozen --offline python -c {QuoteArgument(importStatement)}";
 
-            if (ExecuteUvCommand(uvPath, args, out var stdout, out var stderr))
+            if (ExecuteUvCommand(uvPath, args, OfflineDepCheckTimeoutMs, out string stdout, out string stderr))
             {
                 return true;
             }
@@ -1555,136 +1120,273 @@ namespace MCPForUnity.Editor.Services
                 new[] { stderr, stdout }.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()));
             if (string.IsNullOrWhiteSpace(combinedOutput))
             {
-                combinedOutput = "uv 离线依赖检查失败，但没有返回详细输出。";
+                combinedOutput = "uv 离线依赖检查失败。";
             }
 
             error =
-                "项目内 MCP Server 的本地依赖不完整，已阻止无网启动以避免 MCP 调用时随机失败。\n\n" +
+                "共享 MCP Server 的本地 Python 依赖不完整。\n\n" +
                 $"Server 目录: {serverDirectory}\n\n" +
-                "请先联网执行一次 Server 初始化，或后续使用本地 wheel 离线包初始化。\n\n" +
                 combinedOutput;
             return false;
         }
 
-        private static void AppendHiddenServerLog(string path, string line)
+        // ------------------------------------------------------------------
+        // Detached OS-level file-redirected process launch (zero managed pipes)
+        // ------------------------------------------------------------------
+        private System.Diagnostics.ProcessStartInfo CreateDetachedHiddenProcessStartInfo(string fileName, string arguments, int port)
         {
-            if (line == null)
+            string logPath = GetSharedLaunchLogPath(port);
+            RotateLogIfOversized(logPath);
+            string runStateDir = ServerDeploymentService.GetSharedRunStateDirectory();
+
+            if (IsWindows)
             {
-                return;
+                // Write a clean .cmd wrapper with OS-level file redirection (< NUL >> log 2>&1).
+                // Never use RedirectStandardOutput/Error pipes owned by Unity's reloadable AppDomain!
+                string scriptPath = Path.Combine(runStateDir, $"launch-server-{port}.cmd");
+                string scriptBody =
+                    "@echo off\r\n" +
+                    "chcp 65001 > NUL 2>&1\r\n" +
+                    "set UV_LINK_MODE=copy\r\n" +
+                    $"\"{fileName}\" {arguments} < NUL >> \"{logPath}\" 2>&1\r\n";
+                File.WriteAllText(scriptPath, scriptBody, new UTF8Encoding(false));
+
+                return new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "cmd.exe",
+                    Arguments = $"/c \"\"{scriptPath}\"\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden,
+                    RedirectStandardOutput = false,
+                    RedirectStandardError = false,
+                    WorkingDirectory = runStateDir
+                };
             }
 
-            try
+            string shScriptPath = Path.Combine(runStateDir, $"launch-server-{port}.sh");
+            string shBody =
+                "#!/bin/sh\n" +
+                "export UV_LINK_MODE=copy\n" +
+                $"exec \"{fileName}\" {arguments} </dev/null >>\"{logPath}\" 2>&1\n";
+            File.WriteAllText(shScriptPath, shBody, new UTF8Encoding(false));
+            ExecPath.TryRun("/bin/chmod", $"+x \"{shScriptPath}\"", runStateDir, out _, out _, 3000);
+
+            return new System.Diagnostics.ProcessStartInfo
             {
-                lock (HiddenServerLogLock)
-                {
-                    File.AppendAllText(
-                        path,
-                        $"[{DateTime.Now:O}] {line}{Environment.NewLine}",
-                        Encoding.UTF8);
-                }
-            }
-            catch
-            {
-                // Logging must never break server lifecycle.
-            }
+                FileName = "/bin/sh",
+                Arguments = $"\"{shScriptPath}\"",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = false,
+                RedirectStandardError = false,
+                WorkingDirectory = runStateDir
+            };
         }
 
-        private static void AttachHiddenServerLoggers(System.Diagnostics.Process process)
+        private System.Diagnostics.ProcessStartInfo CreateTerminalProcessStartInfo(string command, int port)
         {
-            if (process == null)
+            if (string.IsNullOrWhiteSpace(command))
+                throw new ArgumentException("Command cannot be empty", nameof(command));
+
+            command = command.Replace("\r", "").Replace("\n", "");
+            string scriptsDir = ServerDeploymentService.GetSharedRunStateDirectory();
+
+            if (IsOSX)
             {
-                return;
+                string scriptPath = Path.Combine(scriptsDir, $"mcp-terminal-{port}.command");
+                File.WriteAllText(scriptPath, $"#!/bin/bash\nset -e\nexport UV_LINK_MODE=copy\nclear\n{command}\n");
+                ExecPath.TryRun("/bin/chmod", $"+x \"{scriptPath}\"", scriptsDir, out _, out _, 3000);
+                return new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "/usr/bin/open",
+                    Arguments = $"-a Terminal \"{scriptPath}\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
             }
 
+            if (IsWindows)
+            {
+                string scriptPath = Path.Combine(scriptsDir, $"mcp-terminal-{port}.cmd");
+                File.WriteAllText(
+                    scriptPath,
+                    "@echo off\r\n" +
+                    "chcp 65001 > NUL 2>&1\r\n" +
+                    "set UV_LINK_MODE=copy\r\n" +
+                    "cls\r\n" +
+                    command + "\r\n",
+                    new UTF8Encoding(false));
+                return new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "cmd.exe",
+                    Arguments = $"/c start \"Sora Unity MCP Server ({port})\" cmd.exe /k \"{scriptPath}\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+            }
+
+            string escaped = command.Replace("'", "'\\''");
+            string bashCmdArgs = $"bash -c \"'UV_LINK_MODE=copy {escaped}; exec bash'\"";
+            return new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "xterm",
+                Arguments = $"-hold -e {bashCmdArgs}",
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+        }
+
+        // ------------------------------------------------------------------
+        // Port & process inspection (no wmic; thread-safe)
+        // ------------------------------------------------------------------
+        private List<int> GetListeningProcessIdsForPort(int port)
+        {
+            var results = new List<int>();
             try
             {
-                string logDir = GetLocalHttpServerLogDirectory();
-                string stdoutPath = Path.Combine(logDir, "central-server.out.log");
-                string stderrPath = Path.Combine(logDir, "central-server.err.log");
-
-                if (process.StartInfo.RedirectStandardOutput)
+                string workingDir = GetCachedWorkingDirectory();
+                if (IsWindows)
                 {
-                    process.OutputDataReceived += (_, e) => AppendHiddenServerLog(stdoutPath, e.Data);
-                    process.BeginOutputReadLine();
-                }
-
-                if (process.StartInfo.RedirectStandardError)
-                {
-                    process.ErrorDataReceived += (_, e) => AppendHiddenServerLog(stderrPath, e.Data);
-                    process.BeginErrorReadLine();
-                }
-
-                process.EnableRaisingEvents = true;
-                process.Exited += (_, _) =>
-                {
-                    lock (HiddenServerProcesses)
+                    ExecPath.TryRun("netstat.exe", "-ano", workingDir, out string stdout, out _);
+                    if (!string.IsNullOrEmpty(stdout))
                     {
-                        HiddenServerProcesses.Remove(process);
+                        string portSuffix = $":{port}";
+                        var lines = stdout.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                        foreach (string line in lines)
+                        {
+                            if (line.Contains("LISTENING") && line.Contains(portSuffix))
+                            {
+                                var parts = line.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                                if (parts.Length >= 5 && parts[1].EndsWith(portSuffix, StringComparison.Ordinal)
+                                    && int.TryParse(parts[parts.Length - 1], out int pid))
+                                {
+                                    results.Add(pid);
+                                }
+                            }
+                        }
                     }
-                };
-
-                lock (HiddenServerProcesses)
+                }
+                else
                 {
-                    HiddenServerProcesses.Add(process);
+                    string lsofPath = File.Exists("/usr/sbin/lsof") ? "/usr/sbin/lsof" : "lsof";
+                    if (ExecPath.TryRun(lsofPath, $"-nP -iTCP:{port} -sTCP:LISTEN -t", workingDir, out string stdout, out _)
+                        && !string.IsNullOrWhiteSpace(stdout))
+                    {
+                        foreach (string pidStr in stdout.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                        {
+                            if (int.TryParse(pidStr.Trim(), out int pid)) results.Add(pid);
+                        }
+                    }
                 }
             }
             catch (Exception ex)
             {
-                McpLog.Warn($"Failed to attach hidden server log capture: {ex.Message}");
+                McpLog.Warn($"检查端口 {port} 占用时异常: {ex.Message}");
+            }
+            return results.Distinct().ToList();
+        }
+
+        private bool TryGetProcessCommandLine(int pid, out string commandLine)
+        {
+            commandLine = null;
+            if (pid <= 0) return false;
+            try
+            {
+                string workingDir = GetCachedWorkingDirectory();
+                bool ok;
+                if (IsWindows)
+                {
+                    string ps = "(Get-CimInstance Win32_Process -Filter 'ProcessId=" + pid + "').CommandLine";
+                    ok = ExecPath.TryRun("powershell", $"-NoProfile -Command \"{ps}\"", workingDir, out commandLine, out _, 5000);
+                }
+                else
+                {
+                    string psPath = File.Exists("/bin/ps") ? "/bin/ps" : "ps";
+                    ok = ExecPath.TryRun(psPath, $"-p {pid} -ww -o args=", workingDir, out commandLine, out _, 5000);
+                }
+                commandLine = commandLine?.Trim();
+                return ok && !string.IsNullOrEmpty(commandLine);
+            }
+            catch
+            {
+                commandLine = null;
+                return false;
             }
         }
 
-        private System.Diagnostics.ProcessStartInfo CreateHiddenProcessStartInfo(string fileName, string arguments, string displayCommand)
+        private bool LooksLikeSoraMcpServerProcess(int pid)
         {
-            if (string.IsNullOrWhiteSpace(displayCommand))
-                throw new ArgumentException("Command cannot be empty", nameof(displayCommand));
-
-#if UNITY_EDITOR_WIN
-            return new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = fileName,
-                Arguments = arguments,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                WorkingDirectory = GetProjectRootPath()
-            };
-#else
-            return new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = fileName,
-                Arguments = arguments,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                WorkingDirectory = GetProjectRootPath()
-            };
-#endif
+            if (!TryGetProcessCommandLine(pid, out string cmdLine)) return false;
+            string lower = cmdLine.ToLowerInvariant();
+            bool hasStateOrDir = lower.Contains("soraunitymcp")
+                || lower.Contains("mcpforunityserver")
+                || lower.Contains("--state-file");
+            bool hasEntrypoint = lower.Contains("mcp-for-unity") || lower.Contains("mcpforunityserver");
+            // Never mistake upstream CoplayDev uvx (`--from mcpforunityserver==...`) for Sora's managed server.
+            bool isUpstreamUvx = lower.Contains("mcpforunityserver==") || lower.Contains("--project-scoped-tools");
+            return hasEntrypoint && hasStateOrDir && !isUpstreamUvx;
         }
 
-        /// <summary>
-        /// Check if the configured HTTP URL is a local address
-        /// </summary>
-        public bool IsLocalUrl()
+        private bool TerminateProcess(int pid)
         {
-            string httpUrl = HttpEndpointUtility.GetBaseUrl();
-            return IsLocalUrl(httpUrl);
+            try
+            {
+                string workingDir = GetCachedWorkingDirectory();
+                if (IsWindows)
+                {
+                    bool ok = ExecPath.TryRun("taskkill", $"/PID {pid} /T", workingDir, out _, out _);
+                    if (!ok) ok = ExecPath.TryRun("taskkill", $"/F /PID {pid} /T", workingDir, out _, out _);
+                    return ok;
+                }
+
+                string killPath = File.Exists("/bin/kill") ? "/bin/kill" : "kill";
+                ExecPath.TryRun(killPath, $"-15 {pid}", workingDir, out _, out _);
+                var deadline = DateTime.UtcNow.AddSeconds(5);
+                while (DateTime.UtcNow < deadline)
+                {
+                    if (!ProcessExistsUnix(pid)) return true;
+                    Thread.Sleep(100);
+                }
+                ExecPath.TryRun(killPath, $"-9 {pid}", workingDir, out _, out _);
+                return !ProcessExistsUnix(pid);
+            }
+            catch (Exception ex)
+            {
+                McpLog.Error($"终止进程 {pid} 失败: {ex.Message}");
+                return false;
+            }
         }
 
-        /// <summary>
-        /// Check if a URL is local (localhost, 127.0.0.1, 0.0.0.0)
-        /// </summary>
+        private bool ProcessExistsUnix(int pid)
+        {
+            try
+            {
+                string psPath = File.Exists("/bin/ps") ? "/bin/ps" : "ps";
+                ExecPath.TryRun(psPath, $"-p {pid} -o pid=", GetCachedWorkingDirectory(), out string stdout, out _, 2000);
+                return !string.IsNullOrWhiteSpace(stdout) && stdout.Any(char.IsDigit);
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        private static int GetCurrentProcessIdSafe()
+        {
+            try { return System.Diagnostics.Process.GetCurrentProcess().Id; }
+            catch { return -1; }
+        }
+
+        public bool IsLocalUrl() => IsLocalUrl(HttpEndpointUtility.GetBaseUrl());
+
         private static bool IsLocalUrl(string url)
         {
             if (string.IsNullOrEmpty(url)) return false;
-
             try
             {
                 var uri = new Uri(url);
-                string host = uri.Host.ToLower();
+                string host = uri.Host.ToLowerInvariant();
                 return host == "localhost" || host == "127.0.0.1" || host == "0.0.0.0" || host == "::1";
             }
             catch
@@ -1693,131 +1395,6 @@ namespace MCPForUnity.Editor.Services
             }
         }
 
-        /// <summary>
-        /// Check if the local HTTP server can be started
-        /// </summary>
-        public bool CanStartLocalServer()
-        {
-            bool useHttpTransport = McpProjectSettings.GetUseHttpTransport();
-            return useHttpTransport && IsLocalUrl();
-        }
-
-        /// <summary>
-        /// Creates a ProcessStartInfo for opening a terminal window with the given command
-        /// Works cross-platform: macOS, Windows, and Linux
-        /// </summary>
-        private System.Diagnostics.ProcessStartInfo CreateTerminalProcessStartInfo(string command)
-        {
-            if (string.IsNullOrWhiteSpace(command))
-                throw new ArgumentException("Command cannot be empty", nameof(command));
-
-            command = command.Replace("\r", "").Replace("\n", "");
-
-#if UNITY_EDITOR_OSX
-            // macOS: Avoid AppleScript (automation permission prompts). Use a .command script and open it.
-            string scriptsDir = Path.Combine(GetProjectRootPath(), "Library", "MCPForUnity", "TerminalScripts");
-            Directory.CreateDirectory(scriptsDir);
-            string scriptPath = Path.Combine(scriptsDir, "mcp-terminal.command");
-            File.WriteAllText(
-                scriptPath,
-                "#!/bin/bash\n" +
-                "set -e\n" +
-                "clear\n" +
-                $"{command}\n");
-            ExecPath.TryRun("/bin/chmod", $"+x \"{scriptPath}\"", Application.dataPath, out _, out _, 3000);
-            return new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = "/usr/bin/open",
-                Arguments = $"-a Terminal \"{scriptPath}\"",
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-#elif UNITY_EDITOR_WIN
-            // Windows: Avoid brittle nested-quote escaping by writing a .cmd script and starting it in a new window.
-            string scriptsDir = Path.Combine(GetProjectRootPath(), "Library", "MCPForUnity", "TerminalScripts");
-            Directory.CreateDirectory(scriptsDir);
-            string scriptPath = Path.Combine(scriptsDir, "mcp-terminal.cmd");
-            File.WriteAllText(
-                scriptPath,
-                "@echo off\r\n" +
-                "cls\r\n" +
-                command + "\r\n");
-            return new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = "cmd.exe",
-                Arguments = $"/c start \"MCP Server\" cmd.exe /k \"{scriptPath}\"",
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-#else
-            // Linux: Try common terminal emulators
-            // We use bash -c to execute the command, so we must properly quote/escape for bash
-            // Escape single quotes for the inner bash string
-            string escapedCommandLinux = command.Replace("'", "'\\''");
-            // Wrap the command in single quotes for bash -c
-            string script = $"'{escapedCommandLinux}; exec bash'";
-            // Escape double quotes for the outer Process argument string
-            string escapedScriptForArg = script.Replace("\"", "\\\"");
-            string bashCmdArgs = $"bash -c \"{escapedScriptForArg}\"";
-            
-            string[] terminals = { "gnome-terminal", "xterm", "konsole", "xfce4-terminal" };
-            string terminalCmd = null;
-            
-            foreach (var term in terminals)
-            {
-                try
-                {
-                    var which = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
-                    {
-                        FileName = "which",
-                        Arguments = term,
-                        UseShellExecute = false,
-                        RedirectStandardOutput = true,
-                        CreateNoWindow = true
-                    });
-                    which.WaitForExit(5000); // Wait for up to 5 seconds, the command is typically instantaneous
-                    if (which.ExitCode == 0)
-                    {
-                        terminalCmd = term;
-                        break;
-                    }
-                }
-                catch { }
-            }
-            
-            if (terminalCmd == null)
-            {
-                terminalCmd = "xterm"; // Fallback
-            }
-            
-            // Different terminals have different argument formats
-            string args;
-            if (terminalCmd == "gnome-terminal")
-            {
-                args = $"-- {bashCmdArgs}";
-            }
-            else if (terminalCmd == "konsole")
-            {
-                args = $"-e {bashCmdArgs}";
-            }
-            else if (terminalCmd == "xfce4-terminal")
-            {
-                // xfce4-terminal expects -e "command string" or -e command arg
-                args = $"--hold -e \"{bashCmdArgs.Replace("\"", "\\\"")}\"";
-            }
-            else // xterm and others
-            {
-                args = $"-hold -e {bashCmdArgs}";
-            }
-            
-            return new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = terminalCmd,
-                Arguments = args,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-#endif
-        }
+        public bool CanStartLocalServer() => McpProjectSettings.GetUseHttpTransport() && IsLocalUrl();
     }
 }
