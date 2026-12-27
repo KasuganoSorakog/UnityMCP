@@ -46,6 +46,11 @@ namespace MCPForUnity.Editor.Services
         private const int OnlineDepInitTimeoutMs = 15 * 60 * 1000;
         private const long MaxLaunchLogBytes = 1024 * 1024;
         private static readonly string BundledWheelhouseRelativePath = Path.Combine("offline", "wheels");
+        private static readonly IReadOnlyDictionary<string, string> UvCommandEnvironment =
+            new Dictionary<string, string>
+            {
+                ["UV_LINK_MODE"] = "copy"
+            };
 
         private static readonly Regex LegacySoraDateVersionRegex = new(@"^\d{8}\.\d+", RegexOptions.Compiled);
 
@@ -257,23 +262,60 @@ namespace MCPForUnity.Editor.Services
                 : GetCachedWorkingDirectory();
             string extraPathPrepend = GetPlatformSpecificPathPrepend();
 
-            // Set UV_LINK_MODE=copy via environment inside ExecPath / process wrapper to avoid
-            // cross-drive hardlink warnings on Windows.
+            // Pass UV_LINK_MODE=copy via ProcessStartInfo.EnvironmentVariables (never via
+            // Windows cmd.exe `set VAR=val && ...`, where cmd captures the trailing space before &&).
             if (IsWindows)
             {
-                string command = $"set UV_LINK_MODE=copy && {QuoteIfNeeded(uvCommand)} {args}";
-                return ExecPath.TryRun("cmd.exe", $"/c \"{command}\"", workingDir, out stdout, out stderr, timeoutMs, extraPathPrepend);
+                if (File.Exists(uvCommand) && uvCommand.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    return ExecPath.TryRun(
+                        uvCommand,
+                        args,
+                        workingDir,
+                        out stdout,
+                        out stderr,
+                        timeoutMs,
+                        extraPathPrepend,
+                        UvCommandEnvironment);
+                }
+
+                string command = $"{QuoteIfNeeded(uvCommand)} {args}";
+                return ExecPath.TryRun(
+                    "cmd.exe",
+                    $"/c \"{command}\"",
+                    workingDir,
+                    out stdout,
+                    out stderr,
+                    timeoutMs,
+                    extraPathPrepend,
+                    UvCommandEnvironment);
             }
 
             string shell = File.Exists("/bin/bash") ? "/bin/bash" : "/bin/sh";
             if (!string.IsNullOrEmpty(shell) && File.Exists(shell))
             {
-                string command = $"UV_LINK_MODE=copy {QuoteIfNeeded(uvCommand)} {args}";
+                string command = $"{QuoteIfNeeded(uvCommand)} {args}";
                 string escaped = command.Replace("\"", "\\\"");
-                return ExecPath.TryRun(shell, $"-lc \"{escaped}\"", workingDir, out stdout, out stderr, timeoutMs, extraPathPrepend);
+                return ExecPath.TryRun(
+                    shell,
+                    $"-lc \"{escaped}\"",
+                    workingDir,
+                    out stdout,
+                    out stderr,
+                    timeoutMs,
+                    extraPathPrepend,
+                    UvCommandEnvironment);
             }
 
-            return ExecPath.TryRun(uvCommand, args, workingDir, out stdout, out stderr, timeoutMs, extraPathPrepend);
+            return ExecPath.TryRun(
+                uvCommand,
+                args,
+                workingDir,
+                out stdout,
+                out stderr,
+                timeoutMs,
+                extraPathPrepend,
+                UvCommandEnvironment);
         }
 
         private static string BuildUvPathFromUvx(string uvxPath)
@@ -1147,7 +1189,7 @@ namespace MCPForUnity.Editor.Services
                 string scriptBody =
                     "@echo off\r\n" +
                     "chcp 65001 > NUL 2>&1\r\n" +
-                    "set UV_LINK_MODE=copy\r\n" +
+                    "set \"UV_LINK_MODE=copy\"\r\n" +
                     $"\"{fileName}\" {arguments} < NUL >> \"{logPath}\" 2>&1\r\n";
                 File.WriteAllText(scriptPath, scriptBody, new UTF8Encoding(false));
 
@@ -1213,7 +1255,7 @@ namespace MCPForUnity.Editor.Services
                     scriptPath,
                     "@echo off\r\n" +
                     "chcp 65001 > NUL 2>&1\r\n" +
-                    "set UV_LINK_MODE=copy\r\n" +
+                    "set \"UV_LINK_MODE=copy\"\r\n" +
                     "cls\r\n" +
                     command + "\r\n",
                     new UTF8Encoding(false));

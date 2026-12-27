@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -165,7 +166,8 @@ namespace MCPForUnity.Editor.Helpers
             out string stdout,
             out string stderr,
             int timeoutMs = 15000,
-            string extraPathPrepend = null)
+            string extraPathPrepend = null,
+            IReadOnlyDictionary<string, string> extraEnvironment = null)
         {
             stdout = string.Empty;
             stderr = string.Empty;
@@ -193,6 +195,16 @@ namespace MCPForUnity.Editor.Helpers
                     psi.EnvironmentVariables["PATH"] = string.IsNullOrEmpty(currentPath)
                         ? extraPathPrepend
                         : (extraPathPrepend + System.IO.Path.PathSeparator + currentPath);
+                }
+                if (extraEnvironment != null)
+                {
+                    foreach (var kv in extraEnvironment)
+                    {
+                        if (!string.IsNullOrEmpty(kv.Key))
+                        {
+                            psi.EnvironmentVariables[kv.Key] = kv.Value ?? string.Empty;
+                        }
+                    }
                 }
 
                 using var process = new Process { StartInfo = psi, EnableRaisingEvents = false };
