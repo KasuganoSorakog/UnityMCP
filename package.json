@@ -1,6 +1,6 @@
 {
   "name": "com.sora.unitymcp",
-  "version": "20261228.0.0",
+  "version": "20261231.0.0",
   "displayName": "Sora Unity MCP",
   "description": "Sora Unity MCP — A hardened MCP (Model Context Protocol) bridge connecting AI assistants (Paseo, Claude Code, Codex, Cursor, etc.) to Unity Editor. Features a dedicated machine-wide central server (127.0.0.1:18080, dual-loopback IPv4/IPv6), server flavor isolation, detached file-logged process lifecycle, bidirectional WebSocket heartbeats with domain-reload grace wait, workspace auto-matching, and call-scoped implicit write locks.",
   "unity": "2021.3",

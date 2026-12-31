@@ -63,6 +63,7 @@ namespace MCPForUnity.Editor.Windows.Components.Connection
         private double lastLocalServerRunningPollTime;
         private bool lastLocalServerRunning;
         private ServerProbeResult lastLocalServerProbe;
+        private int localServerProbeGeneration;
 
         // Health status constants
         private const string HealthStatusUnknown = "未知";
@@ -152,6 +153,11 @@ namespace MCPForUnity.Editor.Windows.Components.Connection
             unityPortField.value = unityPort.ToString();
 
             UpdateHttpFieldVisibility();
+            // Seed initial server-running assumption from active local session so reopening the
+            // window does not flash "Start Server" or treat an active session as orphaned before
+            // the first async /health probe finishes.
+            lastLocalServerRunning = IsHttpLocalSelected() && MCPServiceLocator.Bridge.IsRunning;
+            lastLocalServerProbe = null;
             RefreshHttpUi();
             UpdateConnectionStatus();
 
@@ -323,6 +329,9 @@ namespace MCPForUnity.Editor.Windows.Components.Connection
             HttpEndpointUtility.SaveBaseUrl(httpUrlField.text);
             // Update displayed value to normalized form without re-triggering callbacks/caret jumps.
             httpUrlField.SetValueWithoutNotify(HttpEndpointUtility.GetBaseUrl());
+            localServerProbeGeneration++;
+            lastLocalServerProbe = null;
+            lastLocalServerRunningPollTime = 0;
             OnManualConfigUpdateRequested?.Invoke();
             RefreshHttpUi();
         }
@@ -342,9 +351,16 @@ namespace MCPForUnity.Editor.Windows.Components.Connection
             // NOTE: This also updates lastLocalServerRunning which is used below for session toggle visibility.
             UpdateStartHttpButtonState();
 
-            // Detect orphaned session: if HTTP Local session thinks it's running but the server is gone,
-            // automatically end the session to keep UI in sync with reality.
-            if (showLocalServerControls && isRunning && !lastLocalServerRunning && !connectionToggleInProgress)
+            // Detect orphaned session: only end an active HTTP Local session after an async /health
+            // probe has completed and explicitly confirmed the Sora server is gone or replaced.
+            // Never kill a live session while the initial probe is still pending (e.g. window reopen)
+            // or on a transient probe timeout (ServerProbeStatus.Unknown).
+            bool confirmedServerGone = lastLocalServerProbe != null
+                && !localServerProbeInProgress
+                && (lastLocalServerProbe.Status == ServerProbeStatus.NotRunning
+                    || lastLocalServerProbe.Status == ServerProbeStatus.ForeignServer);
+
+            if (showLocalServerControls && isRunning && confirmedServerGone && !connectionToggleInProgress)
             {
                 McpLog.Info("Server no longer running; ending orphaned session.");
                 _ = EndOrphanedSessionAsync();
@@ -583,15 +599,33 @@ namespace MCPForUnity.Editor.Windows.Components.Connection
         {
             if (localServerProbeInProgress) return;
             localServerProbeInProgress = true;
+            int probeGeneration = localServerProbeGeneration;
             try
             {
                 var probe = await MCPServiceLocator.Server.ProbeServerHealthAsync();
+                if (probeGeneration != localServerProbeGeneration)
+                {
+                    return;
+                }
+
                 lastLocalServerProbe = probe;
-                lastLocalServerRunning = probe.IsSoraServerRunning;
+                if (probe.Status != ServerProbeStatus.Unknown)
+                {
+                    lastLocalServerRunning = probe.IsSoraServerRunning;
+                }
             }
-            catch
+            catch (Exception ex)
             {
-                lastLocalServerRunning = false;
+                if (probeGeneration != localServerProbeGeneration)
+                {
+                    return;
+                }
+
+                lastLocalServerProbe = new ServerProbeResult
+                {
+                    Status = ServerProbeStatus.Unknown,
+                    Details = ex.Message
+                };
             }
             finally
             {
